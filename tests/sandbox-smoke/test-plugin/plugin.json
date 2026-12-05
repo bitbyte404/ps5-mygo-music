@@ -1,0 +1,1 @@
+{"id":"test-plugin","main":"index.js","minAppVersion":"0.1.20","name":"Sandbox Smoke Test Plugin","permissions":{"network":["example.com"]},"settings":[{"default":"concept","key":"platform","type":"select"}],"version":"0.1.0"}

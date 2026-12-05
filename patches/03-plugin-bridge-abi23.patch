@@ -1,0 +1,633 @@
+diff --git a/docs/NATIVE-API.md b/docs/NATIVE-API.md
+index 36d0ff9..26d5b1c 100644
+--- a/docs/NATIVE-API.md
++++ b/docs/NATIVE-API.md
+@@ -17,7 +17,7 @@ Controller.setLightBar('#38bdf8');
+ ## Contract
+ 
+ The modules in `runtime/js/native.js` wrap `globalThis.__ps5ReactNative`, which
+-each host installs before the bundle runs. Its exact shape (ABI v22) is
++each host installs before the bundle runs. Its exact shape (ABI v23) is
+ documented in [`native/shared/host_api.hpp`](../native/shared/host_api.hpp).
+ `native/shared/host_api.cpp` implements the filesystem with POSIX and the object
+ itself; `native/ps5/` and `native/desktop/` implement the platform functions.
+@@ -172,8 +172,9 @@ stay above curl's low-speed cutoff.
+ 
+ Mygo plugins run in a separate QuickJS runtime per plugin
+ (`native/shared/plugin_sandbox.{cpp,hpp}`), not in the React runtime. The
+-sandbox is native-only for now: it adds no `__ps5ReactNative` surface, so
+-the ABI stays v22; the React bridge that drives it from JS will be ABI v23.
++React bridge that drives it is `__ps5ReactNative.plugin` (ABI v23,
++`native/shared/plugin_api.cpp`, wrapped as `Plugins` in
++`runtime/js/native.js`).
+ 
+ - **Isolation.** One `JSRuntime` + one `JSContext` per plugin, 256 MiB heap
+   and 1 MiB stack per plugin, its own interrupt handler. The plugin context
+@@ -215,6 +216,40 @@ the ABI stays v22; the React bridge that drives it from JS will be ABI v23.
+   A spinning plugin still stalls the frame while it runs; the sandbox only
+   guarantees recovery afterwards, not execution-time isolation.
+ 
++### Plugins (ABI v23)
++
++`Plugins` (from `@ps5-react/core`) drives the sandbox from JS. The bridge
++only moves ids, JSON strings and call ids: plugin code runs in its own
++runtime, never in the React one. Plugin folders live at
++`/download0/plugins/<id>` (installed; an installed copy wins) or
++`/app0/plugins/<id>` (bundled with the app, read-only); plugin data at
++`/download0/plugin-data/<id>`. JS never sees a real filesystem path.
++
++| Member | Returns | Notes |
++| --- | --- | --- |
++| `Plugins.available` | boolean | Whether the host offers the bridge (older hosts do not) |
++| `compileCheck(id, main, allowedHosts)` | `{ok, exports, error}` | Syntax + import graph + export collection, without running plugin code |
++| `create(id, main, settingsJson, language, allowedHosts)` | `{ok, exports, error}` | Builds the sandbox (install check included); idempotent while loaded; the plugin's top-level code runs lazily on the first call |
++| `destroy(id)` | boolean | Unloads the plugin, flushing its storage |
++| `exports(id)` | `[name]` | Export names from the install check; throws when unloaded |
++| `can(id, name)` | boolean | Whether the plugin exports `name`, without starting it |
++| `call(id, method, paramsJson, signIn)` | call id | Starts a call (`paramsJson` at most 1 MiB; `signIn` selects the 5-minute timeout); throws on immediate failure (`unsupported`, `busy`, `disabled`, `start failed: …`) |
++| `poll(id, callId)` | `{state, result, code, message}` | `state` is `pending`, `done` or `failed`; `result` is the JSON-encoded return value; `code` is the plugin's error code and `message` its message |
++| `signInPrompt(id)` | `{qr, text} \| null` | Takes the latest pending `host.signInPrompt` (the QR is a URL string only); null when nothing is pending |
++| `applySettings(id, settingsJson)` | `{ok, error}` | Persists `settings.json` and restarts the plugin runtime |
++| `faultDisabled(id)` | boolean | True after more than 3 runtime rebuilds in 5 minutes |
++| `resetFaults(id)` | boolean | Clears a fault-disable (was disabled); the user re-enables the plugin afterwards |
++| `uninstall(id)` | `{ok, error}` | Unloads the plugin and removes `/download0/plugins/<id>` and its data directory; a bundled plugin cannot be uninstalled this way |
++
++Error codes follow mygo's `asError` mapping: `signIn` (show the sign-in
++dialog), `setup` (open the plugin settings), `unavailable` and
++`unsupported` (plain failures), plus kugou-lite's non-standard
++`not_found`, which is a plain error: show its message, never crash. An
++unknown code is a plain error too; an empty message shows the generic
++"the plugin failed" text. Return values are capped at 8 MiB of JSON; over
++that the call fails. At most one call per plugin runs at a time; a second
++`call` while one is active throws `busy`.
++
+ 
+ ## LocalNetwork (ABI v9)
+ 
+diff --git a/native/desktop/CMakeLists.txt b/native/desktop/CMakeLists.txt
+index 58840ee..2ef1b0c 100644
+--- a/native/desktop/CMakeLists.txt
++++ b/native/desktop/CMakeLists.txt
+@@ -41,7 +41,7 @@ target_compile_options(sheenbidi PRIVATE -w)
+ target_include_directories(sheenbidi PUBLIC "${SB_ROOT}/Headers" PRIVATE "${SB_ROOT}/Source")
+ # Same engine options on desktop and PS5, rather than the upstream demo's profile.
+ add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../ps5" runtime)
+-add_executable(ps5-react-preview host.cpp host_platform.cpp network_platform.cpp ../shared/network.cpp ../shared/plugin_sandbox.cpp ../shared/network_api.cpp ../shared/archives.cpp ../shared/archive_writer.cpp rar_worker_process.cpp ../shared/archive_preflight.cpp ../shared/rar5_password.cpp ../shared/archive_api.cpp ../shared/package_api.cpp package_installer.cpp ../shared/browser_capture_api.cpp browser_capture.cpp ../shared/lan.cpp ../shared/lan_api.cpp ../shared/http_server.cpp ../shared/http_server_api.cpp ../shared/image_loader.cpp ../shared/image_api.cpp ../shared/sound_api.cpp ../shared/audio_sink.cpp ../shared/audio_output_api.cpp ../shared/host_api.cpp ../shared/removals.cpp ../shared/copies.cpp ../shared/disk_probes.cpp "${HUI_ROOT}/src/audio/mixer.cpp" ../shared/gl_presenter.cpp ../shared/frame_stats.cpp ../shared/js_heap.cpp ../shared/js_profiler.cpp ../shared/damage_tracker.cpp ../shared/render_workers.cpp ../shared/input_script.cpp ../shared/screenshot.cpp ../shared/text_shaper.cpp ../shared/video_player.cpp ../shared/video_subtitles.cpp ../shared/video_api.cpp ../shared/gl_video.cpp ../shared/gl_upscale.cpp video_decoder.cpp control.cpp "${APP_LAYOUT}/assets.generated.c" "${APP_LAYOUT}/sounds.generated.c")
++add_executable(ps5-react-preview host.cpp host_platform.cpp network_platform.cpp ../shared/network.cpp ../shared/plugin_sandbox.cpp ../shared/plugin_api.cpp ../shared/network_api.cpp ../shared/archives.cpp ../shared/archive_writer.cpp rar_worker_process.cpp ../shared/archive_preflight.cpp ../shared/rar5_password.cpp ../shared/archive_api.cpp ../shared/package_api.cpp package_installer.cpp ../shared/browser_capture_api.cpp browser_capture.cpp ../shared/lan.cpp ../shared/lan_api.cpp ../shared/http_server.cpp ../shared/http_server_api.cpp ../shared/image_loader.cpp ../shared/image_api.cpp ../shared/sound_api.cpp ../shared/audio_sink.cpp ../shared/audio_output_api.cpp ../shared/host_api.cpp ../shared/removals.cpp ../shared/copies.cpp ../shared/disk_probes.cpp "${HUI_ROOT}/src/audio/mixer.cpp" ../shared/gl_presenter.cpp ../shared/frame_stats.cpp ../shared/js_heap.cpp ../shared/js_profiler.cpp ../shared/damage_tracker.cpp ../shared/render_workers.cpp ../shared/input_script.cpp ../shared/screenshot.cpp ../shared/text_shaper.cpp ../shared/video_player.cpp ../shared/video_subtitles.cpp ../shared/video_api.cpp ../shared/gl_video.cpp ../shared/gl_upscale.cpp video_decoder.cpp control.cpp "${APP_LAYOUT}/assets.generated.c" "${APP_LAYOUT}/sounds.generated.c")
+ target_compile_features(ps5-react-preview PRIVATE cxx_std_20)
+ target_compile_options(ps5-react-preview PRIVATE -Wall -Wextra -Werror)
+ target_include_directories(ps5-react-preview PRIVATE ../shared "${APP_GENERATED}" "${STB_IMAGE_DIR}" "${HUI_ROOT}/src" "${ER_ROOT}/engine/text")
+diff --git a/native/shared/host_api.cpp b/native/shared/host_api.cpp
+index 8883eb2..f277fa4 100644
+--- a/native/shared/host_api.cpp
++++ b/native/shared/host_api.cpp
+@@ -728,6 +728,7 @@ void ps5_react_install_host_api(JSContext* ctx) {
+   JS_SetPropertyStr(ctx, api, "lan", ps5_react_lan_api(ctx));
+   JS_SetPropertyStr(ctx, api, "httpServer", ps5_react_http_server_api(ctx));
+   JS_SetPropertyStr(ctx, api, "video", ps5_react_video_api(ctx));
++  JS_SetPropertyStr(ctx, api, "plugin", ps5_react_plugin_api(ctx));
+   JS_SetPropertyStr(ctx, api, "image", ps5_react_image_api(ctx));
+   JS_SetPropertyStr(ctx, api, "sound", ps5_react_sound_api(ctx));
+   JS_SetPropertyStr(ctx, api, "audioOutput", ps5_react_audio_output_api(ctx));
+diff --git a/native/shared/host_api.hpp b/native/shared/host_api.hpp
+index 65ffe1b..6a99156 100644
+--- a/native/shared/host_api.hpp
++++ b/native/shared/host_api.hpp
+@@ -1,7 +1,7 @@
+ // Copyright (C) 2026 half144 and PS5 React contributors
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ // Additional attribution term: see LICENSE-ATTRIBUTION.
+-// Native API contract (ABI v22) between the hosts and `@ps5-react/core`. The input actions hosts
++// Native API contract (ABI v23) between the hosts and `@ps5-react/core`. The input actions hosts
+ // pass to `__ps5ReactDispatch` are a separate contract with its own version (runtime/js/input.js).
+ //
+ // host_api.cpp (shared) installs `globalThis.__ps5ReactNative` through
+@@ -104,6 +104,30 @@
+ //                                  console's install service (PS5 only, needs the payload loader on 9021)
+ //   packages.cancel(id)            stops reporting; an install the console accepted carries on
+ //   packages.poll()                state/error/contentId/status/written/total; consumes terminal results
++//   plugin.compileCheck(id, main, allowedHosts) {ok, exports, error}; syntax + import graph + export
++//                                  collection, without running plugin code; the plugin directory is
++//                                  /download0/plugins/<id> (an installed copy wins) or /app0/plugins/<id>
++//   plugin.create(id, main, settingsJson, language, allowedHosts) {ok, exports, error}; builds the
++//                                  sandbox (install check included) and loads the plugin lazily on the
++//                                  first call; idempotent while loaded
++//   plugin.destroy(id)             boolean; unloads the plugin, flushing its storage
++//   plugin.exports(id)             [name]; the exports the install check collected; throws when unloaded
++//   plugin.can(id, name)           boolean; whether the plugin exports that function, without starting it
++//   plugin.call(id, method, paramsJson, signIn) call id; starts a call to an exported function
++//                                  (paramsJson at most 1 MiB; signIn selects the 5-minute timeout)
++//   plugin.poll(id, callId)        {state: 'pending' | 'done' | 'failed', result, code, message};
++//                                  result is the JSON-encoded return value; code is the plugin's error
++//                                  code (signIn/setup/unavailable/unsupported/not_found/...) and message
++//                                  its message; unknown codes are plain errors, never crashes
++//   plugin.signInPrompt(id)        {qr, text} | null; takes the latest pending host.signInPrompt (the QR
++//                                  is a URL string only); null when nothing is pending
++//   plugin.applySettings(id, settingsJson) {ok, error}; persists settings.json and restarts the plugin
++//   plugin.faultDisabled(id)       boolean; true after more than 3 runtime rebuilds in 5 minutes
++//   plugin.resetFaults(id)         boolean; clears a fault-disable (was disabled); the user re-enables
++//                                  the plugin from the Plugins page afterwards
++//   plugin.uninstall(id)           {ok, error}; unloads the plugin and removes /download0/plugins/<id>
++//                                  and its data directory; a plugin bundled with the app cannot be
++//                                  uninstalled this way
+ //   network.version()              transport version string
+ //   image.load(url, width, height, fit, prefetch) {id, state, name, width, height, error, color}; takes a
+ //                                  reference; fit: 0 cover, 1 contain, 2 stretch, 3 none; prefetch
+@@ -312,5 +336,7 @@ JSValue ps5_react_lan_api(JSContext* ctx);
+ JSValue ps5_react_http_server_api(JSContext* ctx);
+ // ABI v10: video playback (video_api.hpp).
+ JSValue ps5_react_video_api(JSContext* ctx);
++// ABI v23: the plugin sandbox bridge (plugin_api.cpp).
++JSValue ps5_react_plugin_api(JSContext* ctx);
+ // ABI v13: the connected sink's audio capabilities (audio_output_api.cpp).
+ JSValue ps5_react_audio_output_api(JSContext* ctx);
+diff --git a/native/shared/plugin_api.cpp b/native/shared/plugin_api.cpp
+new file mode 100644
+index 0000000..3517028
+--- /dev/null
++++ b/native/shared/plugin_api.cpp
+@@ -0,0 +1,409 @@
++// Copyright (C) 2026 PS5 React contributors
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Additional attribution term: see LICENSE-ATTRIBUTION.
++//
++// Plugin bridge (ABI v23): the React side of the plugin sandbox.
++//
++// `__ps5ReactNative.plugin` drives plugin_sandbox (one QuickJS runtime per
++// plugin) from JS. The bridge owns the live sandboxes, resolves the plugin
++// and data directories from the plugin id, and never hands a real
++// filesystem path to JS: plugin ids are the only address JS ever sees.
++//
++// Layout (app paths; host::resolve_path maps them per platform):
++//   bundled plugins   /app0/plugins/<id>        (read-only, shipped with the app)
++//   installed plugins /download0/plugins/<id>   (writable; an installed copy wins)
++//   plugin data      /download0/plugin-data/<id> (storage.json, settings.json)
++//
++// Everything runs on the render thread and stays synchronous, like the
++// rest of the host API. Long work (a plugin call, a sign-in) is async by
++// construction: call() starts it and returns a call id, poll() reports
++// the outcome; pump_all() in the frame loop drives the plugin while it
++// runs. create()/compileCheck() compile the plugin (COMPILE_ONLY, no
++// plugin code runs) and are the only calls that do file I/O.
++#include "host_api.hpp"
++#include "plugin_sandbox.hpp"
++#include "removals.hpp"
++
++#include <sys/stat.h>
++#include <cerrno>
++#include <climits>
++#include <cstring>
++#include <map>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace {
++
++constexpr const char* kInstalledRoot = "/download0/plugins";
++constexpr const char* kBundledRoot = "/app0/plugins";
++constexpr const char* kDataRoot = "/download0/plugin-data";
++
++struct Value {
++  JSContext* ctx;
++  JSValue value;
++  ~Value() { JS_FreeValue(ctx, value); }
++};
++
++// Live sandboxes, owned by this bridge. create() adds one, destroy() and
++// uninstall() remove it; the app never holds a raw pointer.
++std::map<std::string, plugin_sandbox::Sandbox*>& sandboxes() {
++  static std::map<std::string, plugin_sandbox::Sandbox*> live;
++  return live;
++}
++
++bool valid_id(const std::string& id) {
++  if (id.empty() || id == "local") return false;
++  for (const char c : id)
++    if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') && c != '.' &&
++        c != '_' && c != '-')
++      return false;
++  return true;
++}
++
++bool text(JSContext* ctx, JSValueConst value, std::string& out, std::size_t limit) {
++  if (!JS_IsString(value)) return false;
++  std::size_t size = 0;
++  const char* bytes = JS_ToCStringLen(ctx, &size, value);
++  if (!bytes) return false;
++  const bool valid = size <= limit && !std::memchr(bytes, 0, size);
++  if (valid) out.assign(bytes, size);
++  JS_FreeCString(ctx, bytes);
++  return valid;
++}
++
++// A JS array of short strings (manifest network hosts). Rejects anything
++// else so a bad manifest can never smuggle a host past validation.
++bool string_array(JSContext* ctx, JSValueConst value, std::vector<std::string>& out) {
++  if (!JS_IsArray(value)) return false;
++  std::uint64_t count = 0;
++  if (JS_ToIndex(ctx, &count, value) || count > 512) return false;
++  for (std::uint32_t i = 0; i < count; ++i) {
++    Value item{ctx, JS_GetPropertyUint32(ctx, value, i)};
++    std::string host;
++    if (!text(ctx, item.value, host, 253) || host.empty()) return false;
++    out.push_back(std::move(host));
++  }
++  return true;
++}
++
++JSValue result_object(JSContext* ctx, bool ok, const std::string& error) {
++  JSValue result = JS_NewObject(ctx);
++  JS_SetPropertyStr(ctx, result, "ok", JS_NewBool(ctx, ok));
++  if (!ok) JS_SetPropertyStr(ctx, result, "error", JS_NewString(ctx, error.c_str()));
++  return result;
++}
++
++JSValue result_exports(JSContext* ctx, const std::vector<std::string>& exports) {
++  JSValue result = JS_NewObject(ctx);
++  JS_SetPropertyStr(ctx, result, "ok", JS_NewBool(ctx, true));
++  JSValue list = JS_NewArray(ctx);
++  std::uint32_t i = 0;
++  for (const std::string& name : exports)
++    JS_SetPropertyUint32(ctx, list, i++, JS_NewString(ctx, name.c_str()));
++  JS_SetPropertyStr(ctx, result, "exports", list);
++  return result;
++}
++
++// Resolves the plugin directory for `id`: an installed copy wins over a
++// bundled one. False when the plugin is in neither place.
++bool resolve_plugin_dir(const std::string& id, std::string& real, bool& bundled) {
++  for (const char* root : {kInstalledRoot, kBundledRoot}) {
++    const std::string app_path = std::string(root) + "/" + id;
++    char resolved[PATH_MAX] = "";
++    if (!host::resolve_path(app_path.c_str(), resolved, sizeof resolved)) continue;
++    struct stat st {};
++    if (stat(resolved, &st) == 0 && S_ISDIR(st.st_mode)) {
++      real = resolved;
++      bundled = root == kBundledRoot;
++      return true;
++    }
++  }
++  return false;
++}
++
++// The data directory is always under the writable root; the sandbox
++// creates it (0700) when it first needs it.
++bool resolve_data_dir(const std::string& id, std::string& real) {
++  const std::string app_path = std::string(kDataRoot) + "/" + id;
++  char resolved[PATH_MAX] = "";
++  if (!host::resolve_path(app_path.c_str(), resolved, sizeof resolved)) return false;
++  real = resolved;
++  return true;
++}
++
++// The entry file inside the plugin directory: a plain .js name, never a
++// path (the sandbox loader refuses anything that escapes the directory).
++bool valid_main(const std::string& main) {
++  if (main.empty() || main.size() > 128 || main[0] == '/' || main.find("..") != std::string::npos ||
++      main.find('\\') != std::string::npos || main.find('/') != std::string::npos)
++    return false;
++  return main.size() > 3 && main.compare(main.size() - 3, 3, ".js") == 0;
++}
++
++bool valid_language(const std::string& language) {
++  return language == "zh-CN" || language == "en";
++}
++
++plugin_sandbox::Config config_for(const std::string& id, const std::string& plugin_dir,
++                                  const std::string& data_dir, const std::string& main,
++                                  const std::string& settings_json, const std::string& language,
++                                  const std::vector<std::string>& allowed_hosts) {
++  plugin_sandbox::Config config;
++  config.id = id;
++  config.plugin_dir = plugin_dir;
++  config.main_file = main;
++  config.data_dir = data_dir;
++  config.settings_json = settings_json;
++  config.language = language;
++  config.allowed_hosts = allowed_hosts;
++  return config;
++}
++
++JSValue compile_check(JSContext* ctx, JSValueConst, int, JSValueConst* argv) {
++  std::string id, main;
++  std::vector<std::string> allowed_hosts;
++  if (!text(ctx, argv[0], id, 128) || !valid_id(id))
++    return JS_ThrowTypeError(ctx, "plugin.compileCheck: id must match [A-Za-z0-9._-]+ and not be 'local'");
++  if (!text(ctx, argv[1], main, 128) || !valid_main(main))
++    return JS_ThrowTypeError(ctx, "plugin.compileCheck: main must be a .js file name inside the plugin directory");
++  if (!string_array(ctx, argv[2], allowed_hosts))
++    return JS_ThrowTypeError(ctx, "plugin.compileCheck: allowedHosts must be an array of host names");
++  std::string plugin_dir, data_dir;
++  bool bundled = false;
++  if (!resolve_plugin_dir(id, plugin_dir, bundled))
++    return result_object(ctx, false, "plugin " + id + " is not installed");
++  if (!resolve_data_dir(id, data_dir))
++    return result_object(ctx, false, "cannot resolve the plugin data directory");
++  std::vector<std::string> exports;
++  std::string error;
++  const plugin_sandbox::Config config =
++      config_for(id, plugin_dir, data_dir, main, "{}", "zh-CN", allowed_hosts);
++  if (!plugin_sandbox::compile_check(config, exports, error))
++    return result_object(ctx, false, error);
++  return result_exports(ctx, exports);
++}
++
++JSValue create(JSContext* ctx, JSValueConst, int, JSValueConst* argv) {
++  std::string id, main, settings_json, language;
++  std::vector<std::string> allowed_hosts;
++  if (!text(ctx, argv[0], id, 128) || !valid_id(id))
++    return JS_ThrowTypeError(ctx, "plugin.create: id must match [A-Za-z0-9._-]+ and not be 'local'");
++  if (!text(ctx, argv[1], main, 128) || !valid_main(main))
++    return JS_ThrowTypeError(ctx, "plugin.create: main must be a .js file name inside the plugin directory");
++  if (!text(ctx, argv[2], settings_json, 64 * 1024) || !text(ctx, argv[3], language, 16) ||
++      !valid_language(language))
++    return JS_ThrowTypeError(ctx, "plugin.create: settingsJson must be a JSON string and language 'zh-CN' or 'en'");
++  if (!string_array(ctx, argv[4], allowed_hosts))
++    return JS_ThrowTypeError(ctx, "plugin.create: allowedHosts must be an array of host names");
++  if (sandboxes().count(id)) {
++    plugin_sandbox::Sandbox* live = sandboxes()[id];
++    return result_exports(ctx, plugin_sandbox::exports(live));
++  }
++  std::string plugin_dir, data_dir;
++  bool bundled = false;
++  if (!resolve_plugin_dir(id, plugin_dir, bundled))
++    return result_object(ctx, false, "plugin " + id + " is not installed");
++  if (!resolve_data_dir(id, data_dir))
++    return result_object(ctx, false, "cannot resolve the plugin data directory");
++  std::string error;
++  const plugin_sandbox::Config config =
++      config_for(id, plugin_dir, data_dir, main, settings_json, language, allowed_hosts);
++  plugin_sandbox::Sandbox* sandbox = plugin_sandbox::create(config, error);
++  if (!sandbox) return result_object(ctx, false, error);
++  sandboxes()[id] = sandbox;
++  return result_exports(ctx, plugin_sandbox::exports(sandbox));
++}
++
++JSValue destroy(JSContext* ctx, JSValueConst, int, JSValueConst* argv) {
++  std::string id;
++  if (!text(ctx, argv[0], id, 128) || !valid_id(id))
++    return JS_ThrowTypeError(ctx, "plugin.destroy: id must match [A-Za-z0-9._-]+ and not be 'local'");
++  const auto found = sandboxes().find(id);
++  if (found == sandboxes().end()) return JS_FALSE;
++  plugin_sandbox::destroy(found->second);
++  sandboxes().erase(found);
++  return JS_TRUE;
++}
++
++JSValue exports(JSContext* ctx, JSValueConst, int, JSValueConst* argv) {
++  std::string id;
++  if (!text(ctx, argv[0], id, 128) || !valid_id(id))
++    return JS_ThrowTypeError(ctx, "plugin.exports: id must match [A-Za-z0-9._-]+ and not be 'local'");
++  const auto found = sandboxes().find(id);
++  if (found == sandboxes().end())
++    return JS_ThrowPlainError(ctx, "plugin.exports %s: plugin is not loaded", id.c_str());
++  JSValue list = JS_NewArray(ctx);
++  std::uint32_t i = 0;
++  for (const std::string& name : plugin_sandbox::exports(found->second))
++    JS_SetPropertyUint32(ctx, list, i++, JS_NewString(ctx, name.c_str()));
++  return list;
++}
++
++JSValue can(JSContext* ctx, JSValueConst, int, JSValueConst* argv) {
++  std::string id, name;
++  if (!text(ctx, argv[0], id, 128) || !valid_id(id))
++    return JS_ThrowTypeError(ctx, "plugin.can: id must match [A-Za-z0-9._-]+ and not be 'local'");
++  if (!text(ctx, argv[1], name, 128))
++    return JS_ThrowTypeError(ctx, "plugin.can: name must be a string");
++  const auto found = sandboxes().find(id);
++  if (found == sandboxes().end()) return JS_FALSE;
++  return JS_NewBool(ctx, plugin_sandbox::can(found->second, name.c_str()));
++}
++
++JSValue call(JSContext* ctx, JSValueConst, int, JSValueConst* argv) {
++  std::string id, method, params_json;
++  if (!text(ctx, argv[0], id, 128) || !valid_id(id))
++    return JS_ThrowTypeError(ctx, "plugin.call: id must match [A-Za-z0-9._-]+ and not be 'local'");
++  if (!text(ctx, argv[1], method, 128))
++    return JS_ThrowTypeError(ctx, "plugin.call: method must be a string");
++  if (!text(ctx, argv[2], params_json, 1024 * 1024))
++    return JS_ThrowTypeError(ctx, "plugin.call: paramsJson must be a JSON string of at most 1 MiB");
++  const auto found = sandboxes().find(id);
++  if (found == sandboxes().end())
++    return JS_ThrowPlainError(ctx, "plugin.call %s.%s: plugin is not loaded", id.c_str(), method.c_str());
++  std::string error;
++  const std::uint32_t call_id = plugin_sandbox::call_start(
++      found->second, method.c_str(), params_json, JS_ToBool(ctx, argv[3]) == 1, error);
++  if (!call_id)
++    return JS_ThrowPlainError(ctx, "plugin.call %s.%s: %s", id.c_str(), method.c_str(), error.c_str());
++  return JS_NewUint32(ctx, call_id);
++}
++
++JSValue poll(JSContext* ctx, JSValueConst, int, JSValueConst* argv) {
++  std::string id;
++  std::uint32_t call_id = 0;
++  if (!text(ctx, argv[0], id, 128) || !valid_id(id))
++    return JS_ThrowTypeError(ctx, "plugin.poll: id must match [A-Za-z0-9._-]+ and not be 'local'");
++  if (JS_ToUint32(ctx, &call_id, argv[1]))
++    return JS_ThrowTypeError(ctx, "plugin.poll: callId must be a number");
++  JSValue result = JS_NewObject(ctx);
++  const auto found = sandboxes().find(id);
++  if (found == sandboxes().end()) {
++    JS_SetPropertyStr(ctx, result, "state", JS_NewString(ctx, "failed"));
++    JS_SetPropertyStr(ctx, result, "code", JS_NewString(ctx, ""));
++    JS_SetPropertyStr(ctx, result, "message", JS_NewString(ctx, "plugin is not loaded"));
++    return result;
++  }
++  std::string result_json, code, message;
++  const plugin_sandbox::CallState state =
++      plugin_sandbox::call_poll(found->second, call_id, result_json, code, message);
++  JS_SetPropertyStr(ctx, result, "state",
++                    JS_NewString(ctx, state == plugin_sandbox::CallState::kPending
++                                          ? "pending"
++                                          : state == plugin_sandbox::CallState::kDone ? "done" : "failed"));
++  if (state == plugin_sandbox::CallState::kDone)
++    JS_SetPropertyStr(ctx, result, "result", JS_NewString(ctx, result_json.c_str()));
++  if (state == plugin_sandbox::CallState::kFailed) {
++    JS_SetPropertyStr(ctx, result, "code", JS_NewString(ctx, code.c_str()));
++    JS_SetPropertyStr(ctx, result, "message", JS_NewString(ctx, message.c_str()));
++  }
++  return result;
++}
++
++JSValue sign_in_prompt(JSContext* ctx, JSValueConst, int, JSValueConst* argv) {
++  std::string id;
++  if (!text(ctx, argv[0], id, 128) || !valid_id(id))
++    return JS_ThrowTypeError(ctx, "plugin.signInPrompt: id must match [A-Za-z0-9._-]+ and not be 'local'");
++  const auto found = sandboxes().find(id);
++  if (found == sandboxes().end()) return JS_NULL;
++  std::string qr, prompt_text;
++  if (!plugin_sandbox::take_sign_in_prompt(found->second, qr, prompt_text)) return JS_NULL;
++  JSValue prompt = JS_NewObject(ctx);
++  JS_SetPropertyStr(ctx, prompt, "qr", JS_NewString(ctx, qr.c_str()));
++  JS_SetPropertyStr(ctx, prompt, "text", JS_NewString(ctx, prompt_text.c_str()));
++  return prompt;
++}
++
++JSValue apply_settings(JSContext* ctx, JSValueConst, int, JSValueConst* argv) {
++  std::string id, settings_json;
++  if (!text(ctx, argv[0], id, 128) || !valid_id(id))
++    return JS_ThrowTypeError(ctx, "plugin.applySettings: id must match [A-Za-z0-9._-]+ and not be 'local'");
++  if (!text(ctx, argv[1], settings_json, 64 * 1024))
++    return JS_ThrowTypeError(ctx, "plugin.applySettings: settingsJson must be a JSON string");
++  const auto found = sandboxes().find(id);
++  if (found == sandboxes().end())
++    return result_object(ctx, false, "plugin is not loaded");
++  std::string error;
++  if (!plugin_sandbox::apply_settings(found->second, settings_json, error))
++    return result_object(ctx, false, error);
++  return result_object(ctx, true, "");
++}
++
++JSValue fault_disabled(JSContext* ctx, JSValueConst, int, JSValueConst* argv) {
++  std::string id;
++  if (!text(ctx, argv[0], id, 128) || !valid_id(id))
++    return JS_ThrowTypeError(ctx, "plugin.faultDisabled: id must match [A-Za-z0-9._-]+ and not be 'local'");
++  const auto found = sandboxes().find(id);
++  if (found == sandboxes().end()) return JS_FALSE;
++  return JS_NewBool(ctx, plugin_sandbox::fault_disabled(found->second));
++}
++
++JSValue reset_faults(JSContext* ctx, JSValueConst, int, JSValueConst* argv) {
++  std::string id;
++  if (!text(ctx, argv[0], id, 128) || !valid_id(id))
++    return JS_ThrowTypeError(ctx, "plugin.resetFaults: id must match [A-Za-z0-9._-]+ and not be 'local'");
++  const auto found = sandboxes().find(id);
++  if (found == sandboxes().end()) return JS_FALSE;
++  const bool was_disabled = plugin_sandbox::fault_disabled(found->second);
++  plugin_sandbox::reset_faults(found->second);
++  return JS_NewBool(ctx, was_disabled);
++}
++
++JSValue uninstall(JSContext* ctx, JSValueConst, int, JSValueConst* argv) {
++  std::string id;
++  if (!text(ctx, argv[0], id, 128) || !valid_id(id))
++    return JS_ThrowTypeError(ctx, "plugin.uninstall: id must match [A-Za-z0-9._-]+ and not be 'local'");
++  const auto found = sandboxes().find(id);
++  if (found != sandboxes().end()) {
++    plugin_sandbox::destroy(found->second);
++    sandboxes().erase(found);
++  }
++  // Only an installed copy can be uninstalled; a bundled plugin ships
++  // with the app and stays until the app itself is removed.
++  const std::string installed_path = std::string(kInstalledRoot) + "/" + id;
++  char installed_real[PATH_MAX] = "";
++  if (!host::resolve_path(installed_path.c_str(), installed_real, sizeof installed_real))
++    return result_object(ctx, false, "cannot resolve the plugin directory");
++  struct stat st {};
++  if (stat(installed_real, &st) != 0 || !S_ISDIR(st.st_mode))
++    return result_object(ctx, false, "plugin " + id + " is bundled with the app and cannot be uninstalled");
++  if (!removals::remove_tree(installed_real, false))
++    return result_object(ctx, false,
++                         "cannot remove the plugin directory: " + std::string(std::strerror(errno)));
++  // The plugin's own data goes with it (host.removeDataDir is deliberately
++  // not exposed to plugins; only this host-side uninstall removes it).
++  std::string data_dir;
++  if (resolve_data_dir(id, data_dir) && !removals::remove_tree(data_dir, true))
++    return result_object(ctx, false,
++                         "plugin removed but its data directory could not be removed: " +
++                             std::string(std::strerror(errno)));
++  return result_object(ctx, true, "");
++}
++
++}  // namespace
++
++JSValue ps5_react_plugin_api(JSContext* ctx) {
++  JSValue out = JS_NewObject(ctx);
++  for (const auto& item : {std::pair<const char*, JSCFunction*>{"compileCheck", &compile_check},
++                           {"create", &create},
++                           {"destroy", &destroy},
++                           {"exports", &exports},
++                           {"can", &can},
++                           {"call", &call},
++                           {"poll", &poll},
++                           {"signInPrompt", &sign_in_prompt},
++                           {"applySettings", &apply_settings},
++                           {"faultDisabled", &fault_disabled},
++                           {"resetFaults", &reset_faults},
++                           {"uninstall", &uninstall}}) {
++    // Arity is the count the bridge validates; QuickJS pads the rest with undefined.
++    int length = 1;
++    if (item.first == std::string("compileCheck") || item.first == std::string("can")) length = 2;
++    if (item.first == std::string("create")) length = 5;
++    if (item.first == std::string("call")) length = 4;
++    if (item.first == std::string("poll") || item.first == std::string("applySettings")) length = 2;
++    JS_SetPropertyStr(ctx, out, item.first, JS_NewCFunction(ctx, item.second, item.first, length));
++  }
++  return out;
++}
+diff --git a/runtime/js/index.js b/runtime/js/index.js
+index bba456b..1216b17 100644
+--- a/runtime/js/index.js
++++ b/runtime/js/index.js
+@@ -17,7 +17,7 @@ export {Screens, Screen, useIsScreenActive} from './screens.js';
+ export {Video} from './video.js';
+ export {DownloadFormats} from './download-formats.js';
+ export {Platform, DeviceInfo, FileSystem, Notifications, Users, Controller, useGamepad, useControllerEvents, Linking, Power, Display, AudioOutput, Fonts, BackHandler,
+-  Http, Downloads, Archives, Packages, SelfUpdate, Payloads, BrowserCapture, LocalNetwork, LocalServer, Sound} from './native.js';
++  Http, Downloads, Archives, Packages, SelfUpdate, Payloads, BrowserCapture, LocalNetwork, LocalServer, Sound, Plugins} from './native.js';
+ 
+ // Input protocol v1 compatibility: each direction is followed by its legacy action.
+ const legacyActions = {up: 'previous', left: 'previous', down: 'next', right: 'next'};
+diff --git a/runtime/js/native.js b/runtime/js/native.js
+index f5db294..35c6980 100644
+--- a/runtime/js/native.js
++++ b/runtime/js/native.js
+@@ -550,6 +550,45 @@ export const Packages = Object.freeze({
+   },
+ });
+ 
++/**
++ * Mygo plugins in their QuickJS sandboxes (ABI v23). The bridge only moves
++ * ids, JSON strings and call ids across: plugin code runs in its own
++ * runtime, never in the React one. Calls are async by construction —
++ * `call` starts one and returns a call id, `poll` reports it — because a
++ * plugin call can outlive a frame (network, sign-in). The sandbox, not
++ * this wrapper, enforces timeouts (30 s, 5 min for sign-in), the 8 MiB
++ * return cap and the fault-disable after 3 rebuilds in 5 minutes.
++ */
++export const Plugins = Object.freeze({
++  /** Whether the host offers the plugin bridge at all (older hosts do not). */
++  get available() { return Boolean(globalThis.__ps5ReactNative?.plugin); },
++  /** Syntax + import graph + export collection, without running plugin code. */
++  compileCheck: (id, main, allowedHosts) => host().plugin.compileCheck(id, main, allowedHosts),
++  /** Build the sandbox (install check included); idempotent while loaded. */
++  create: (id, main, settingsJson, language, allowedHosts) =>
++    host().plugin.create(id, main, settingsJson, language, allowedHosts),
++  /** Unload the plugin, flushing its storage. */
++  destroy: id => host().plugin.destroy(id),
++  /** Export names the install check collected; throws when unloaded. */
++  exports: id => host().plugin.exports(id),
++  /** Whether the plugin exports `name`, without starting it. */
++  can: (id, name) => host().plugin.can(id, name),
++  /** Start a call; returns a call id (throws on immediate failure). */
++  call: (id, method, paramsJson, signIn = false) => host().plugin.call(id, method, paramsJson, signIn),
++  /** `{state: 'pending' | 'done' | 'failed', result, code, message}`. */
++  poll: (id, callId) => host().plugin.poll(id, callId),
++  /** The latest pending sign-in prompt `{qr, text}`, or null. */
++  signInPrompt: id => host().plugin.signInPrompt(id),
++  /** Persist settings and restart the plugin runtime. */
++  applySettings: (id, settingsJson) => host().plugin.applySettings(id, settingsJson),
++  /** True after more than 3 runtime rebuilds in 5 minutes. */
++  faultDisabled: id => host().plugin.faultDisabled(id),
++  /** Clear a fault-disable; the user re-enables the plugin afterwards. */
++  resetFaults: id => host().plugin.resetFaults(id),
++  /** Unload the plugin and remove its folder and its data directory. */
++  uninstall: id => host().plugin.uninstall(id),
++});
++
+ /**
+  * Replacing the app's own image, which it cannot do while it runs from it (PS5 only; it needs the payload
+  * loader on port 9021). `arm(controlDir)` sends updater.elf (native/ps5/payloads/updater.c), which waits
+diff --git a/tools/build_ps5.py b/tools/build_ps5.py
+index 16276c9..69d42a3 100644
+--- a/tools/build_ps5.py
++++ b/tools/build_ps5.py
+@@ -158,6 +158,7 @@ def main():
+                ROOT / "native/ps5/elevation_transport.cpp",
+                ROOT / "native/shared/host_api.cpp", ROOT / "native/shared/removals.cpp", ROOT / "native/shared/copies.cpp", ROOT / "native/shared/disk_probes.cpp", ROOT / "native/shared/network.cpp",
+                ROOT / "native/shared/plugin_sandbox.cpp",
++               ROOT / "native/shared/plugin_api.cpp",
+                ROOT / "native/shared/network_api.cpp", ROOT / "native/shared/archives.cpp", ROOT / "native/shared/archive_preflight.cpp", ROOT / "native/shared/rar5_password.cpp", ROOT / "native/shared/archive_writer.cpp", ROOT / "native/shared/archive_api.cpp", ROOT / "native/shared/browser_capture_api.cpp", ROOT / "native/shared/lan.cpp", ROOT / "native/shared/lan_api.cpp", ROOT / "native/shared/http_server.cpp", ROOT / "native/shared/http_server_api.cpp", ROOT / "native/ps5/browser_capture.cpp", ROOT / "native/shared/package_api.cpp", ROOT / "native/ps5/package_installer.cpp", ROOT / "native/ps5/payload_loader.cpp", ROOT / "native/ps5/relaunch.cpp", ROOT / "native/ps5/crash_log.cpp", ROOT / "native/ps5/utf8_locale.cpp", ROOT / "native/ps5/network_platform.cpp",
+                ROOT / "native/shared/image_loader.cpp", ROOT / "native/shared/image_api.cpp",
+                ROOT / "native/shared/sound_api.cpp", layout_dirs[0] / "sounds.generated.c",

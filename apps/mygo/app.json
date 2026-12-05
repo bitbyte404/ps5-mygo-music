@@ -1,0 +1,23 @@
+{
+  "$schema": "../../ps5-react/app.schema.json",
+  "contentId": "UP9000-PPSA99055_00-MYGO000000000000",
+  "filesystemAccess": "console",
+  "name": "mygo-music",
+  "networking": true,
+  "render": {
+    "height": 1440,
+    "width": 2560
+  },
+  "resources": [
+    "media",
+    "plugins"
+  ],
+  "surface": {
+    "height": 1080,
+    "width": 1920
+  },
+  "timeoutSeconds": 0,
+  "titleId": "PPSA99055",
+  "version": "01.000.000",
+  "video": true
+}

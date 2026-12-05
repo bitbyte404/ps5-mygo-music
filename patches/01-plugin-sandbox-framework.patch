@@ -1,0 +1,214 @@
+diff --git a/docs/NATIVE-API.md b/docs/NATIVE-API.md
+index 2a40b6b..36d0ff9 100644
+--- a/docs/NATIVE-API.md
++++ b/docs/NATIVE-API.md
+@@ -36,9 +36,11 @@ itself; `native/ps5/` and `native/desktop/` implement the platform functions.
+ - **Missing host.** If `__ps5ReactNative` does not exist (for example when a
+   module is evaluated outside a PS5 React host), every call throws an error
+   explaining that a PS5 React host is required.
+-- **QuickJS runtime.** The runtime has no `Date` objects (`Date.now()` works),
+-  typed arrays, or `Proxy`; values cross the boundary as strings, numbers,
+-  booleans, plain objects, arrays, and `null`.
++- **QuickJS runtime.** The React runtime has no `Date` objects (`Date.now()`
++  works), typed arrays, or `Proxy`; values cross the boundary as strings,
++  numbers, booleans, plain objects, arrays, and `null`. Typed arrays and
++  BigInt exist only inside plugin sandbox contexts (see "Plugin sandbox"
++  below), not in the React context.
+ 
+ ## Platform
+ 
+@@ -166,6 +168,54 @@ enqueued with `unlimited: true` (an app's own update, say) is exempt. A capped d
+ opens about one connection per MB/s of the cap, so each still gets bytes often enough to
+ stay above curl's low-speed cutoff.
+ 
++## Plugin sandbox
++
++Mygo plugins run in a separate QuickJS runtime per plugin
++(`native/shared/plugin_sandbox.{cpp,hpp}`), not in the React runtime. The
++sandbox is native-only for now: it adds no `__ps5ReactNative` surface, so
++the ABI stays v22; the React bridge that drives it from JS will be ABI v23.
++
++- **Isolation.** One `JSRuntime` + one `JSContext` per plugin, 256 MiB heap
++  and 1 MiB stack per plugin, its own interrupt handler. The plugin context
++  has typed arrays and BigInt enabled; it never sees `__ps5ReactNative`,
++  `screen`, or the bridge's console/timers.
++- **Host API (narrow).** `host.setting`, `host.storage.get/set/remove`
++  (JSON values, persisted to `plugin-data/<id>/storage.json`, directory
++  0700, file 0600, written via `.part` + rename), `host.crypto.md5`,
++  `host.t`, `host.language`, `host.signInPrompt({qr, text})` (the QR is a URL
++  string only), `console.log/info/warn/error` (prefixed `plugin <id>:`),
++  `host.platform` / `host.arch` (`"ps5"`). Deliberately absent:
++  `host.spawn`, `host.webSignIn`, `host.waitForRedirect`, `host.openURL`,
++  `host.removeDataDir`, `host.dir`, `host.dataDir`,
++  `host.crypto.aesEcbEncrypt`.
++- **Shims.** `TextEncoder`/`TextDecoder` (UTF-8), `atob`/`btoa` (Latin-1),
++  `setTimeout`/`setInterval`/`clearTimeout`/`clearInterval` (sandbox-owned
++  queue, 64 concurrent), `Date.now()`, `performance.now()`. No `URL`, no
++  `Proxy`, no `WeakRef`, no JS-level `eval()`.
++- **Modules.** ES modules load natively (`JS_SetModuleLoaderFunc`): only
++  relative imports (`./`, `../`) that stay inside the plugin directory and
++  end in `.js`. Install checks compile only (`JS_EVAL_FLAG_COMPILE_ONLY`)
++  and collect exports (the 46 standard mygo exports plus `trackMVs` /
++  `mvStream`); top-level code runs on first use. No TypeScript, no
++  precompiled plugin bytecode.
++- **fetch.** `fetch(url, options)` is whitelisted to the manifest's
++  `permissions.network` hosts (exact, `*.example.com` for subdomains, or
++  `*`), https-only, port 443-only. Responses arrive as raw bytes (kept in
++  the native task, up to `maxBytes`, default 1 MiB, max 4 MiB) and are
++  handed to JS as an `ArrayBuffer` (`JS_NewArrayBufferCopy`); `text()` /
++  `json()` decode from those bytes. Redirects are never followed
++  automatically: a 3xx `Response` is returned for the plugin to decide, so
++  a redirect can never fetch an unlisted host or leak custom headers
++  cross-host.
++- **Timeouts and restarts.** Calls time out after 30 s (`signIn`: 5 min);
++  a plugin gets at most 1000 host calls per call. A timeout or out-of-memory
++  discards the whole plugin runtime; the next call lazily rebuilds it
++  (login state survives, it lives in `storage.json`). More than 3 rebuilds
++  in 5 minutes fault-disables the plugin until it is manually re-enabled.
++  A spinning plugin still stalls the frame while it runs; the sandbox only
++  guarantees recovery afterwards, not execution-time isolation.
++
++
+ ## LocalNetwork (ABI v9)
+ 
+ `LocalNetwork.broadcast({port, message, timeoutMs, maxReplies, signal})` sends one UDP
+diff --git a/native/desktop/CMakeLists.txt b/native/desktop/CMakeLists.txt
+index adad7e5..58840ee 100644
+--- a/native/desktop/CMakeLists.txt
++++ b/native/desktop/CMakeLists.txt
+@@ -41,7 +41,7 @@ target_compile_options(sheenbidi PRIVATE -w)
+ target_include_directories(sheenbidi PUBLIC "${SB_ROOT}/Headers" PRIVATE "${SB_ROOT}/Source")
+ # Same engine options on desktop and PS5, rather than the upstream demo's profile.
+ add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../ps5" runtime)
+-add_executable(ps5-react-preview host.cpp host_platform.cpp network_platform.cpp ../shared/network.cpp ../shared/network_api.cpp ../shared/archives.cpp ../shared/archive_writer.cpp rar_worker_process.cpp ../shared/archive_preflight.cpp ../shared/rar5_password.cpp ../shared/archive_api.cpp ../shared/package_api.cpp package_installer.cpp ../shared/browser_capture_api.cpp browser_capture.cpp ../shared/lan.cpp ../shared/lan_api.cpp ../shared/http_server.cpp ../shared/http_server_api.cpp ../shared/image_loader.cpp ../shared/image_api.cpp ../shared/sound_api.cpp ../shared/audio_sink.cpp ../shared/audio_output_api.cpp ../shared/host_api.cpp ../shared/removals.cpp ../shared/copies.cpp ../shared/disk_probes.cpp "${HUI_ROOT}/src/audio/mixer.cpp" ../shared/gl_presenter.cpp ../shared/frame_stats.cpp ../shared/js_heap.cpp ../shared/js_profiler.cpp ../shared/damage_tracker.cpp ../shared/render_workers.cpp ../shared/input_script.cpp ../shared/screenshot.cpp ../shared/text_shaper.cpp ../shared/video_player.cpp ../shared/video_subtitles.cpp ../shared/video_api.cpp ../shared/gl_video.cpp ../shared/gl_upscale.cpp video_decoder.cpp control.cpp "${APP_LAYOUT}/assets.generated.c" "${APP_LAYOUT}/sounds.generated.c")
++add_executable(ps5-react-preview host.cpp host_platform.cpp network_platform.cpp ../shared/network.cpp ../shared/plugin_sandbox.cpp ../shared/network_api.cpp ../shared/archives.cpp ../shared/archive_writer.cpp rar_worker_process.cpp ../shared/archive_preflight.cpp ../shared/rar5_password.cpp ../shared/archive_api.cpp ../shared/package_api.cpp package_installer.cpp ../shared/browser_capture_api.cpp browser_capture.cpp ../shared/lan.cpp ../shared/lan_api.cpp ../shared/http_server.cpp ../shared/http_server_api.cpp ../shared/image_loader.cpp ../shared/image_api.cpp ../shared/sound_api.cpp ../shared/audio_sink.cpp ../shared/audio_output_api.cpp ../shared/host_api.cpp ../shared/removals.cpp ../shared/copies.cpp ../shared/disk_probes.cpp "${HUI_ROOT}/src/audio/mixer.cpp" ../shared/gl_presenter.cpp ../shared/frame_stats.cpp ../shared/js_heap.cpp ../shared/js_profiler.cpp ../shared/damage_tracker.cpp ../shared/render_workers.cpp ../shared/input_script.cpp ../shared/screenshot.cpp ../shared/text_shaper.cpp ../shared/video_player.cpp ../shared/video_subtitles.cpp ../shared/video_api.cpp ../shared/gl_video.cpp ../shared/gl_upscale.cpp video_decoder.cpp control.cpp "${APP_LAYOUT}/assets.generated.c" "${APP_LAYOUT}/sounds.generated.c")
+ target_compile_features(ps5-react-preview PRIVATE cxx_std_20)
+ target_compile_options(ps5-react-preview PRIVATE -Wall -Wextra -Werror)
+ target_include_directories(ps5-react-preview PRIVATE ../shared "${APP_GENERATED}" "${STB_IMAGE_DIR}" "${HUI_ROOT}/src" "${ER_ROOT}/engine/text")
+diff --git a/native/desktop/host.cpp b/native/desktop/host.cpp
+index 0540400..39cedbb 100644
+--- a/native/desktop/host.cpp
++++ b/native/desktop/host.cpp
+@@ -39,6 +39,7 @@ void er_register_assets(void);
+ #include "input_script.hpp"
+ #include "js_heap.hpp"
+ #include "js_profiler.hpp"
++#include "plugin_sandbox.hpp"
+ #include "render_workers.hpp"
+ #include "screenshot.hpp"
+ #include "text_shaper.hpp"
+@@ -479,6 +480,7 @@ struct Host {
+     stats.lap(FrameStats::input, now_us());
+     er_perf_phase_begin(ER_PERF_PHASE_JS);
+     er_runtime_pump();
++    plugin_sandbox::pump_all();
+     const std::int64_t step_us = now_us();
+     const bool stepped = ps5_react_frame(er_runtime_context(), std::min(50.0, (step_us - previous_step_us) / 1000.0));
+     previous_step_us = step_us;
+diff --git a/native/ps5/native_host.cpp b/native/ps5/native_host.cpp
+index c7ce12d..2af73bf 100644
+--- a/native/ps5/native_host.cpp
++++ b/native/ps5/native_host.cpp
+@@ -30,6 +30,7 @@
+ #include "input_script.hpp"
+ #include "js_heap.hpp"
+ #include "js_profiler.hpp"
++#include "plugin_sandbox.hpp"
+ #include "payload_loader.hpp"
+ #include "screenshot.hpp"
+ #include "text_shaper.hpp"
+@@ -581,6 +582,7 @@ bool run_proof() {
+       er_perf_phase_begin(ER_PERF_PHASE_JS);
+       beat("js");
+       er_runtime_pump();
++      plugin_sandbox::pump_all();
+       // The display shows a new frame every vblank, so motion advances by whole vblanks, not by the
+       // loop's jittery wall-clock interval.
+       const std::int64_t vblank_us = 1000000 / refresh_hz;
+diff --git a/native/shared/network.cpp b/native/shared/network.cpp
+index f08b09f..c30d5e1 100644
+--- a/native/shared/network.cpp
++++ b/native/shared/network.cpp
+@@ -642,6 +642,7 @@ public:
+   std::uint32_t enqueue(Request request, std::string& error);
+   void cancel(std::uint32_t id);
+   std::vector<Snapshot> poll();
++  bool sandbox_snapshot(std::uint32_t id, Snapshot& out);
+   bool running() const { return running_; }
+   void set_rate_limit(std::uint64_t bytes_per_second) { rate_limit_ = bytes_per_second; }
+ private:
+@@ -832,12 +833,28 @@ std::vector<Snapshot> Service::poll() {
+   std::lock_guard lock(mutex_);
+   for (auto it = jobs_.begin(); it != jobs_.end();) {
+     const auto& job = *it;
++    // Sandbox-owned jobs are invisible here: the sandbox reclaims them with
++    // sandbox_snapshot(), so React's network.poll() can neither see nor
++    // consume a plugin fetch, and the sandbox pump cannot steal a React task.
++    if (job->request.sandbox_owned) { ++it; continue; }
+     { std::lock_guard job_lock(job->mutex); out.push_back(job->snapshot); }
+     if (job->finalized) it = jobs_.erase(it); else ++it;
+   }
+   return out;
+ }
+ 
++bool Service::sandbox_snapshot(std::uint32_t id, Snapshot& out) {
++  std::lock_guard lock(mutex_);
++  for (auto it = jobs_.begin(); it != jobs_.end(); ++it) {
++    const auto& job = *it;
++    if (job->snapshot.id != id || !job->request.sandbox_owned) continue;
++    { std::lock_guard job_lock(job->mutex); out = job->snapshot; }
++    if (job->finalized) jobs_.erase(it);
++    return true;
++  }
++  return false;
++}
++
+ bool decimal(std::string_view text, std::uint64_t& value) {
+   const auto result = std::from_chars(text.data(), text.data()+text.size(), value);
+   return result.ec == std::errc{} && result.ptr == text.data()+text.size();
+@@ -1693,6 +1710,7 @@ void stop() { service.stop(); }
+ std::uint32_t enqueue(Request request, std::string& error) { return service.enqueue(std::move(request), error); }
+ void cancel(std::uint32_t id) { service.cancel(id); }
+ std::vector<Snapshot> poll() { return service.poll(); }
++bool sandbox_snapshot(std::uint32_t id, Snapshot& out) { return service.sandbox_snapshot(id, out); }
+ void set_rate_limit(std::uint64_t bytes_per_second) { service.set_rate_limit(bytes_per_second); }
+ bool downloading() { return downloading_file; }
+ bool running() { return service.running(); }
+diff --git a/native/shared/network.hpp b/native/shared/network.hpp
+index 9d06633..f68fa6c 100644
+--- a/native/shared/network.hpp
++++ b/native/shared/network.hpp
+@@ -25,6 +25,11 @@ struct Request {
+   bool follow_redirects = true, reject_html = false;
+   // Exempt from set_rate_limit (an app's own update).
+   bool unlimited = false;
++  // Owned by a plugin sandbox (plugin_sandbox.cpp): Service::poll() never
++  // returns or consumes these jobs; the sandbox reclaims its own snapshots
++  // with sandbox_snapshot(). Without this, the sandbox pump and the React
++  // network.poll() would steal each other's completed tasks.
++  bool sandbox_owned = false;
+ };
+ struct Snapshot {
+   std::uint32_t id = 0;
+@@ -43,6 +48,9 @@ void stop();
+ std::uint32_t enqueue(Request request, std::string& error);
+ void cancel(std::uint32_t id);
+ std::vector<Snapshot> poll();
++// Copies the current snapshot of one sandbox-owned job; when the job is
++// finalized it is removed from the queue. False when no such job exists.
++bool sandbox_snapshot(std::uint32_t id, Snapshot& out);
+ // Caps what file downloads receive together, in bytes per second; 0 lifts the cap. It applies at once,
+ // to downloads already running too, except those marked unlimited.
+ void set_rate_limit(std::uint64_t bytes_per_second);
+diff --git a/tools/build_ps5.py b/tools/build_ps5.py
+index 9141823..16276c9 100644
+--- a/tools/build_ps5.py
++++ b/tools/build_ps5.py
+@@ -157,6 +157,7 @@ def main():
+                ROOT / "native/ps5/filesystem_access.cpp",
+                ROOT / "native/ps5/elevation_transport.cpp",
+                ROOT / "native/shared/host_api.cpp", ROOT / "native/shared/removals.cpp", ROOT / "native/shared/copies.cpp", ROOT / "native/shared/disk_probes.cpp", ROOT / "native/shared/network.cpp",
++               ROOT / "native/shared/plugin_sandbox.cpp",
+                ROOT / "native/shared/network_api.cpp", ROOT / "native/shared/archives.cpp", ROOT / "native/shared/archive_preflight.cpp", ROOT / "native/shared/rar5_password.cpp", ROOT / "native/shared/archive_writer.cpp", ROOT / "native/shared/archive_api.cpp", ROOT / "native/shared/browser_capture_api.cpp", ROOT / "native/shared/lan.cpp", ROOT / "native/shared/lan_api.cpp", ROOT / "native/shared/http_server.cpp", ROOT / "native/shared/http_server_api.cpp", ROOT / "native/ps5/browser_capture.cpp", ROOT / "native/shared/package_api.cpp", ROOT / "native/ps5/package_installer.cpp", ROOT / "native/ps5/payload_loader.cpp", ROOT / "native/ps5/relaunch.cpp", ROOT / "native/ps5/crash_log.cpp", ROOT / "native/ps5/utf8_locale.cpp", ROOT / "native/ps5/network_platform.cpp",
+                ROOT / "native/shared/image_loader.cpp", ROOT / "native/shared/image_api.cpp",
+                ROOT / "native/shared/sound_api.cpp", layout_dirs[0] / "sounds.generated.c",

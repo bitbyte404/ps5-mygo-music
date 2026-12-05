@@ -1,0 +1,3173 @@
+diff --git a/native/shared/plugin_sandbox.hpp b/native/shared/plugin_sandbox.hpp
+new file mode 100644
+index 0000000..e66b657
+--- /dev/null
++++ b/native/shared/plugin_sandbox.hpp
+@@ -0,0 +1,137 @@
++// Copyright (C) 2026 PS5 React contributors
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Additional attribution term: see LICENSE-ATTRIBUTION.
++//
++// Plugin sandbox (mygo-music): one QuickJS runtime + one context per plugin.
++//
++// A plugin runs in its own JSRuntime, isolated from the React runtime: its own
++// 256 MiB memory limit, its own interrupt handler (call timeout), its own GC.
++// It never sees `__ps5ReactNative`, `er_bridge_install` or `install_screen`;
++// the only native capability it gets is the narrow `host` object, a whitelisted
++// `fetch`, and the JS shims installed before its code runs.
++//
++// Everything runs on the render thread, like the rest of the framework. A
++// plugin that spins still stalls the frame while it runs; the interrupt
++// handler cuts it off, and the sandbox then discards the whole runtime and
++// lazily rebuilds it on the next call. Execution-time isolation does not
++// exist on this host; recovery after a cutoff does.
++//
++// Wiring: the host frame loop calls plugin_sandbox::pump_all() once per frame
++// (next to er_runtime_pump()). The future React bridge (ABI v23) will drive
++// create/can/call_start/call_poll from JS; this file is the native side only
++// and adds no `__ps5ReactNative` surface.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace plugin_sandbox {
++
++// Opaque per-plugin sandbox. All functions must be called on the render
++// thread (the thread that created the sandbox and pumps it).
++struct Sandbox;
++
++struct Config {
++  // Plugin id, e.g. "kugou-lite". Used in log prefixes and storage paths.
++  // Must match [A-Za-z0-9._-]+ and must not be "local".
++  std::string id;
++  // Real filesystem path of the plugin directory (contains the entry file,
++  // locales/, ...). Module imports resolve inside this directory only.
++  std::string plugin_dir;
++  // Entry file inside plugin_dir, e.g. "index.js". Only .js is accepted.
++  std::string main_file = "index.js";
++  // Real filesystem path of the plugin's data directory
++  // (plugin-data/<id>). Created with mode 0700 when missing; storage.json
++  // and settings.json live here.
++  std::string data_dir;
++  // Initial settings as a JSON object of string values, e.g.
++  // {"platform":"concept"}. Persisted to settings.json on apply_settings.
++  std::string settings_json = "{}";
++  // App language for host.t / host.language: "zh-CN" or "en".
++  std::string language = "zh-CN";
++  // Manifest permissions.network: exact hosts ("gateway.kugou.com"),
++  // "*.kugou.com" (subdomains only, not the base domain), or "*" (any host).
++  // fetch is https-only and port 443-only regardless.
++  std::vector<std::string> allowed_hosts;
++  // Call timeout: default 30 s, signIn 5 min (mygo callTimeout/signInTimeout).
++  std::uint32_t call_timeout_ms = 30 * 1000;
++  std::uint32_t sign_in_timeout_ms = 5 * 60 * 1000;
++};
++
++// Log sink: one line, no trailing newline. Default writes to stderr.
++// The PS5 host may point this at its async log instead.
++using LogFn = void (*)(const char* line);
++void set_log_fn(LogFn fn);
++
++// Creates a sandbox and runs the install check (syntax + import graph +
++// export collection) in a throwaway runtime, without executing plugin code.
++// On failure returns nullptr and fills `error`. The plugin runtime itself is
++// built lazily on the first call.
++Sandbox* create(const Config& config, std::string& error);
++// Destroys the sandbox: cancels pending fetches and timers, frees the
++// runtime, flushes storage to disk (best effort).
++void destroy(Sandbox* sandbox);
++
++// The exports this plugin provides, from the install check: the intersection
++// of the module's exported function names with the 46 standard mygo exports
++// plus the kugou-lite extensions trackMVs/mvStream.
++std::vector<std::string> exports(Sandbox* sandbox);
++// True when the plugin exports a function with that name. Does not start
++// the plugin (mygo Can() semantics).
++bool can(Sandbox* sandbox, const char* name);
++
++// Compile-only install check without creating a sandbox: validates syntax
++// and the import graph and collects exports. No plugin code executes.
++bool compile_check(const Config& config, std::vector<std::string>& exports_out,
++                   std::string& error);
++
++// Call state, as reported by call_poll().
++enum class CallState {
++  kPending,  // still running (or waiting for the plugin to start)
++  kDone,     // result_json holds the JSON-encoded return value
++  kFailed,   // error_code / error_message hold the failure
++};
++
++// Starts a call to an exported function. params_json is a JSON value (an
++// object for the usual one-argument exports); empty means `undefined`.
++// sign_in selects the 5-minute timeout (the signIn export); otherwise the
++// default 30 s timeout applies. Returns 0 on immediate failure and fills
++// error_out ("unsupported", "busy", "disabled", "start failed: ...").
++// Otherwise returns a call id; poll it until kDone/kFailed. At most one
++// call per sandbox runs at a time; a second call_start reports "busy".
++std::uint32_t call_start(Sandbox* sandbox, const char* method,
++                         const std::string& params_json, bool sign_in,
++                         std::string& error_out);
++CallState call_poll(Sandbox* sandbox, std::uint32_t call_id,
++                    std::string& result_json, std::string& error_code,
++                    std::string& error_message);
++
++// Takes the latest pending host.signInPrompt({qr, text}) (last call wins).
++// Returns false when no prompt is pending. The QR is a URL string only.
++bool take_sign_in_prompt(Sandbox* sandbox, std::string& qr_url, std::string& text);
++
++// Applies new settings JSON (string map): persists settings.json and
++// restarts the plugin runtime, so the new settings take effect on the next
++// call. Returns false (and fills error) when the JSON is not a string map.
++bool apply_settings(Sandbox* sandbox, const std::string& settings_json,
++                    std::string& error);
++
++// True when the plugin was fault-disabled (more than 3 runtime rebuilds in
++// 5 minutes). A disabled plugin refuses new calls until reset_faults().
++bool fault_disabled(Sandbox* sandbox);
++void reset_faults(Sandbox* sandbox);
++
++// Per-frame pump for every live sandbox: fires due timers, drains pending
++// promise jobs, completes fetches, enforces call deadlines, flushes dirty
++// storage. Call once per frame from the host frame loop, on the render
++// thread. Cheap when no sandbox is live.
++void pump_all();
++
++// Test/diagnostics only: evaluates JS in the sandbox context and returns the
++// JSON-encoded result, or "error: <message>" on failure. Starts the plugin
++// if needed. Never exposed to plugin code; plugin JS cannot reach it.
++std::string eval_for_test(Sandbox* sandbox, const char* js);
++
++}  // namespace plugin_sandbox
+diff --git a/native/shared/plugin_sandbox.cpp b/native/shared/plugin_sandbox.cpp
+new file mode 100644
+index 0000000..cde301e
+--- /dev/null
++++ b/native/shared/plugin_sandbox.cpp
+@@ -0,0 +1,3024 @@
++// Copyright (C) 2026 PS5 React contributors
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Additional attribution term: see LICENSE-ATTRIBUTION.
++//
++// Plugin sandbox implementation. See plugin_sandbox.hpp for the contract.
++//
++// Layout of this file:
++//   1. small helpers (time, logging, files, paths, JSON file loading)
++//   2. MD5 (RFC 1321, written from the standard; no framework MD5 exists)
++//   3. the per-plugin Sandbox state
++//   4. context assembly: intrinsics, Date.now/performance.now, console,
++//      host object, JS shims (TextEncoder/TextDecoder, atob/btoa), timers,
++//      fetch + the Response class
++//   5. the ES module loader (relative paths inside the plugin dir only)
++//   6. install check, lazy start, the call protocol, timeout/OOM discard
++//   7. the public API
++//
++// Context creation replicates exactly what er_js_new_context() installs for
++// ER_JS_INTRINSIC_TYPED_ARRAYS | ER_JS_INTRINSIC_BIGINT (base objects,
++// RegExp, JSON, Map/Set, Promise, typed arrays, BigInt, performance.now(),
++// and the Date.now-only shim instead of the full Date intrinsic), using the
++// QuickJS calls directly. That keeps this file linkable without er_runtime.c
++// (whose bridge dependencies would drag the whole engine into a test
++// harness); the installed JS surface is identical, and the smoke test in
++// tests/sandbox-smoke/ asserts it.
++#include "plugin_sandbox.hpp"
++
++#include "js_heap.hpp"
++#include "network.hpp"
++
++extern "C" {
++#include "quickjs.h"
++}
++
++#include <algorithm>
++#include <array>
++#include <cctype>
++#include <cerrno>
++#include <chrono>
++#include <cmath>
++#include <cstdarg>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <ctime>
++#include <fcntl.h>
++#include <limits.h>
++#include <map>
++#include <set>
++#include <string>
++#include <sys/stat.h>
++#include <sys/types.h>
++#include <thread>
++#include <unistd.h>
++#include <utility>
++#include <vector>
++
++namespace plugin_sandbox {
++namespace {
++
++// ---------------------------------------------------------------------------
++// Constants (mygo parity: plugin.go callTimeout/signInTimeout, memoryLimit)
++// ---------------------------------------------------------------------------
++constexpr std::size_t kMemoryLimit = 256u * 1024u * 1024u;  // per plugin
++constexpr std::size_t kMaxStackSize = 1024u * 1024u;
++constexpr std::size_t kMaxHostCallsPerCall = 1000;
++constexpr std::size_t kMaxTimers = 64;
++constexpr std::size_t kMaxPendingJobsPerPump = 100;
++constexpr std::size_t kMaxTimerCallbacksPerPump = 16;
++constexpr std::size_t kMaxResultBytes = 8u * 1024u * 1024u;
++constexpr std::size_t kMaxStringArg = 1024u * 1024u;  // md5 / storage value
++constexpr std::size_t kMaxModuleBytes = 8u * 1024u * 1024u;
++constexpr std::size_t kMaxRebuilds = 3;
++constexpr std::int64_t kRebuildWindowMs = 5 * 60 * 1000;
++constexpr std::int64_t kTimerBudgetMs = 30 * 1000;
++constexpr const char* kArch = "x86_64";
++
++// The 46 standard mygo exports (internal/plugin/source.go) plus the
++// kugou-lite extensions trackMVs/mvStream.
++constexpr const char* kKnownExports[] = {
++    "signIn", "signOut", "account", "setSetting", "home", "browse", "search",
++    "suggest", "recent", "played", "liked", "isLiked", "like", "likeEpisode",
++    "album", "artist", "saveAlbum", "followArtist", "savePlaylist",
++    "subscribeShow", "savedAlbums", "playlists", "playlist", "createPlaylist",
++    "renamePlaylist", "deletePlaylist", "addToPlaylist", "removeFromPlaylist",
++    "movePlaylistTrack", "shows", "show", "stations", "stationNext", "comments",
++    "likeComment", "postComment", "lyrics", "stream", "remotePlay",
++    "remotePause", "remoteResume", "remoteSeek", "remoteVolume", "remoteState",
++    "remoteDevices", "remoteUse", "trackMVs", "mvStream",
++};
++bool is_known_export(const std::string& name) {
++  for (const char* known : kKnownExports) if (name == known) return true;
++  return false;
++}
++
++// ---------------------------------------------------------------------------
++// Time, logging
++// ---------------------------------------------------------------------------
++std::int64_t now_ms() {
++  timespec ts{};
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return static_cast<std::int64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
++}
++std::int64_t wall_ms() {
++  timespec ts{};
++  clock_gettime(CLOCK_REALTIME, &ts);
++  return static_cast<std::int64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
++}
++
++LogFn g_log_fn = nullptr;
++void log_line(const char* format, ...) {
++  char line[1024];
++  va_list args;
++  va_start(args, format);
++  std::vsnprintf(line, sizeof line, format, args);
++  va_end(args);
++  if (g_log_fn) g_log_fn(line);
++  else std::fprintf(stderr, "%s\n", line);
++}
++
++// ---------------------------------------------------------------------------
++// Files and paths (POSIX; the caller passes already-resolved real paths)
++// ---------------------------------------------------------------------------
++bool read_file(const std::string& path, std::size_t max_bytes, std::string& out,
++               std::string& error) {
++  FILE* file = std::fopen(path.c_str(), "rb");
++  if (!file) {
++    error = "cannot open " + path + ": " + std::strerror(errno);
++    return false;
++  }
++  char buffer[65536];
++  out.clear();
++  for (;;) {
++    const std::size_t count = std::fread(buffer, 1, sizeof buffer, file);
++    if (count) {
++      if (out.size() + count > max_bytes) {
++        std::fclose(file);
++        error = "file too large: " + path;
++        return false;
++      }
++      out.append(buffer, count);
++    }
++    if (count < sizeof buffer) break;
++  }
++  const bool ok = std::ferror(file) == 0;
++  if (!ok) error = "cannot read " + path + ": " + std::strerror(errno);
++  std::fclose(file);
++  return ok;
++}
++
++bool mkdir_p(const std::string& path, mode_t mode) {
++  if (path.empty()) return false;
++  std::string current;
++  for (std::size_t i = 0; i <= path.size(); ++i) {
++    if (i == path.size() || path[i] == '/') {
++      if (!current.empty() && current != "/") {
++        if (::mkdir(current.c_str(), mode) != 0 && errno != EEXIST) return false;
++      }
++    }
++    if (i < path.size()) current += path[i];
++  }
++  return true;
++}
++
++// Writes `bytes` to path atomically: path.part (mode 0600) then rename.
++bool write_file_atomic(const std::string& path, const std::string& bytes,
++                       std::string& error) {
++  const std::string part = path + ".part";
++  const int fd = ::open(part.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
++  if (fd < 0) {
++    error = "cannot write " + part + ": " + std::strerror(errno);
++    return false;
++  }
++  (void)::fchmod(fd, 0600);
++  std::size_t done = 0;
++  bool ok = true;
++  while (done < bytes.size()) {
++    const ssize_t count = ::write(fd, bytes.data() + done, bytes.size() - done);
++    if (count <= 0) { ok = false; break; }
++    done += static_cast<std::size_t>(count);
++  }
++  if (::close(fd) != 0) ok = false;
++  if (!ok) {
++    error = "cannot write " + part + ": " + std::strerror(errno);
++    ::unlink(part.c_str());
++    return false;
++  }
++  if (::rename(part.c_str(), path.c_str()) != 0) {
++    error = "cannot rename " + part + ": " + std::strerror(errno);
++    ::unlink(part.c_str());
++    return false;
++  }
++  return true;
++}
++
++
++// Lexically normalizes an absolute path (drops "." and empty parts, resolves
++// ".." by popping; returns "" when ".." would escape the root "/").
++std::string lexical_normalize(const std::string& path) {
++  if (path.empty() || path[0] != '/') return "";
++  std::vector<std::string> parts;
++  std::size_t i = 0;
++  while (i < path.size()) {
++    const std::size_t slash = path.find('/', i);
++    const std::string part = path.substr(i, slash == std::string::npos
++                                                ? std::string::npos
++                                                : slash - i);
++    if (part.empty() || part == ".") {
++      // skip
++    } else if (part == "..") {
++      if (parts.empty()) return "";
++      parts.pop_back();
++    } else {
++      parts.push_back(part);
++    }
++    if (slash == std::string::npos) break;
++    i = slash + 1;
++  }
++  std::string out;
++  for (const std::string& part : parts) { out += "/"; out += part; }
++  return out.empty() ? "/" : out;
++}
++
++bool is_within(const std::string& root, const std::string& path) {
++  if (path == root) return true;
++  return path.size() > root.size() && path.compare(0, root.size(), root) == 0 &&
++         path[root.size()] == '/';
++}
++
++bool has_suffix(const std::string& text, const char* suffix) {
++  const std::size_t n = std::strlen(suffix);
++  return text.size() >= n && text.compare(text.size() - n, n, suffix) == 0;
++}
++
++// Minimal JSON string escaping for keys we write (storage.json, settings.json).
++std::string json_escape(const std::string& text) {
++  static constexpr char kHex[] = "0123456789abcdef";
++  std::string out = "\"";
++  for (const unsigned char c : text) {
++    switch (c) {
++      case '"': out += "\\\""; break;
++      case '\\': out += "\\\\"; break;
++      case '\b': out += "\\b"; break;
++      case '\f': out += "\\f"; break;
++      case '\n': out += "\\n"; break;
++      case '\r': out += "\\r"; break;
++      case '\t': out += "\\t"; break;
++      default:
++        if (c < 0x20) {
++          out += "\\u00";
++          out += kHex[c >> 4];
++          out += kHex[c & 15];
++        } else {
++          out += static_cast<char>(c);
++        }
++    }
++  }
++  out += "\"";
++  return out;
++}
++
++// ---------------------------------------------------------------------------
++// MD5 (RFC 1321). Written from the standard; the framework has no MD5.
++// ---------------------------------------------------------------------------
++class Md5 {
++ public:
++  Md5() { reset(); }
++  void reset() {
++    state_[0] = 0x67452301u; state_[1] = 0xefcdab89u; state_[2] = 0x98badcfeu;
++    state_[3] = 0x10325476u;
++    bits_ = 0; buffered_ = 0;
++  }
++  void update(const void* data, std::size_t size) {
++    const auto* bytes = static_cast<const std::uint8_t*>(data);
++    bits_ += static_cast<std::uint64_t>(size) * 8;
++    while (size) {
++      const std::size_t take = std::min<std::size_t>(64 - buffered_, size);
++      std::memcpy(buffer_ + buffered_, bytes, take);
++      buffered_ += take; bytes += take; size -= take;
++      if (buffered_ == 64) { transform(buffer_); buffered_ = 0; }
++    }
++  }
++  std::array<std::uint8_t, 16> finish() {
++    const std::uint64_t bits = bits_;
++    const std::uint8_t pad = 0x80;
++    update(&pad, 1);
++    const std::uint8_t zero = 0;
++    while (buffered_ != 56) update(&zero, 1);
++    std::uint8_t length[8];
++    for (int i = 0; i < 8; ++i) length[i] = static_cast<std::uint8_t>(bits >> (8 * i));
++    // Feed the length directly: it must not change `bits_` any further.
++    for (int i = 0; i < 8;) {
++      const std::size_t take = std::min<std::size_t>(64 - buffered_, 8 - static_cast<std::size_t>(i));
++      std::memcpy(buffer_ + buffered_, length + i, take);
++      buffered_ += take; i += static_cast<int>(take);
++      if (buffered_ == 64) { transform(buffer_); buffered_ = 0; }
++    }
++    std::array<std::uint8_t, 16> out{};
++    for (int i = 0; i < 4; ++i)
++      for (int j = 0; j < 4; ++j)
++        out[4 * i + j] = static_cast<std::uint8_t>(state_[i] >> (8 * j));
++    return out;
++  }
++
++ private:
++  static std::uint32_t rol(std::uint32_t value, unsigned bits) {
++    return (value << bits) | (value >> (32 - bits));
++  }
++  void transform(const std::uint8_t block[64]) {
++    static constexpr std::uint32_t k[64] = {
++        0xd76aa478u, 0xe8c7b756u, 0x242070dbu, 0xc1bdceeeu, 0xf57c0fafu,
++        0x4787c62au, 0xa8304613u, 0xfd469501u, 0x698098d8u, 0x8b44f7afu,
++        0xffff5bb1u, 0x895cd7beu, 0x6b901122u, 0xfd987193u, 0xa679438eu,
++        0x49b40821u, 0xf61e2562u, 0xc040b340u, 0x265e5a51u, 0xe9b6c7aau,
++        0xd62f105du, 0x02441453u, 0xd8a1e681u, 0xe7d3fbc8u, 0x21e1cde6u,
++        0xc33707d6u, 0xf4d50d87u, 0x455a14edu, 0xa9e3e905u, 0xfcefa3f8u,
++        0x676f02d9u, 0x8d2a4c8au, 0xfffa3942u, 0x8771f681u, 0x6d9d6122u,
++        0xfde5380cu, 0xa4beea44u, 0x4bdecfa9u, 0xf6bb4b60u, 0xbebfbc70u,
++        0x289b7ec6u, 0xeaa127fau, 0xd4ef3085u, 0x04881d05u, 0xd9d4d039u,
++        0xe6db99e5u, 0x1fa27cf8u, 0xc4ac5665u, 0xf4292244u, 0x432aff97u,
++        0xab9423a7u, 0xfc93a039u, 0x655b59c3u, 0x8f0ccc92u, 0xffeff47du,
++        0x85845dd1u, 0x6fa87e4fu, 0xfe2ce6e0u, 0xa3014314u, 0x4e0811a1u,
++        0xf7537e82u, 0xbd3af235u, 0x2ad7d2bbu, 0xeb86d391u};
++    static constexpr unsigned s[64] = {
++        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
++        5, 9,  14, 20, 5, 9,  14, 20, 5, 9,  14, 20, 5, 9,  14, 20,
++        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
++        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21};
++    std::uint32_t m[16];
++    for (int i = 0; i < 16; ++i)
++      m[i] = static_cast<std::uint32_t>(block[4 * i]) |
++             (static_cast<std::uint32_t>(block[4 * i + 1]) << 8) |
++             (static_cast<std::uint32_t>(block[4 * i + 2]) << 16) |
++             (static_cast<std::uint32_t>(block[4 * i + 3]) << 24);
++    std::uint32_t a = state_[0], b = state_[1], c = state_[2], d = state_[3];
++    for (int i = 0; i < 64; ++i) {
++      std::uint32_t f = 0;
++      unsigned g = 0;
++      if (i < 16) { f = (b & c) | (~b & d); g = static_cast<unsigned>(i); }
++      else if (i < 32) { f = (d & b) | (~d & c); g = static_cast<unsigned>((5 * i + 1) % 16); }
++      else if (i < 48) { f = b ^ c ^ d; g = static_cast<unsigned>((3 * i + 5) % 16); }
++      else { f = c ^ (b | ~d); g = static_cast<unsigned>((7 * i) % 16); }
++      const std::uint32_t tmp = d;
++      d = c;
++      c = b;
++      b = b + rol(a + f + k[i] + m[g], s[i]);
++      a = tmp;
++    }
++    state_[0] += a; state_[1] += b; state_[2] += c; state_[3] += d;
++  }
++  std::uint32_t state_[4]{};
++  std::uint64_t bits_ = 0;
++  std::uint8_t buffer_[64]{};
++  std::size_t buffered_ = 0;
++};
++
++std::string md5_hex(const std::string& text) {
++  Md5 md5;
++  md5.update(text.data(), text.size());
++  const auto digest = md5.finish();
++  static constexpr char kHex[] = "0123456789abcdef";
++  std::string out(32, '0');
++  for (int i = 0; i < 16; ++i) {
++    out[2 * i] = kHex[digest[i] >> 4];
++    out[2 * i + 1] = kHex[digest[i] & 15];
++  }
++  return out;
++}
++
++// ---------------------------------------------------------------------------
++// QuickJS value helpers
++// ---------------------------------------------------------------------------
++struct Value {
++  JSContext* ctx;
++  JSValue value;
++  ~Value() { JS_FreeValue(ctx, value); }
++};
++
++// Returns the exception's message, or "unknown error".
++std::string exception_message(JSContext* ctx, JSValue exception) {
++  Value message{ctx, JS_GetPropertyStr(ctx, exception, "message")};
++  std::size_t size = 0;
++  const char* text = JS_ToCStringLen(ctx, &size, message.value);
++  std::string out = text ? std::string(text, size) : "unknown error";
++  if (text) JS_FreeCString(ctx, text);
++  if (out.empty()) out = "unknown error";
++  return out;
++}
++
++// Returns the pending exception's message, or "" when there is none.
++std::string take_exception_message(JSContext* ctx) {
++  JSValue exception = JS_GetException(ctx);
++  if (JS_IsNull(exception) || JS_IsUndefined(exception)) {
++    JS_FreeValue(ctx, exception);
++    return "";
++  }
++  std::string message = exception_message(ctx, exception);
++  JS_FreeValue(ctx, exception);
++  return message;
++}
++
++// Reads a JS string argument as std::string. Returns false (and throws a
++// TypeError) when the argument is not a string or is over `limit` bytes.
++bool string_arg(JSContext* ctx, JSValueConst value, const char* call,
++                std::string& out, std::size_t limit = kMaxStringArg) {
++  if (!JS_IsString(value)) {
++    JS_ThrowTypeError(ctx, "%s: expected a string argument", call);
++    return false;
++  }
++  std::size_t size = 0;
++  const char* text = JS_ToCStringLen(ctx, &size, value);
++  if (!text) return false;  // exception already pending
++  const bool ok = size <= limit;
++  if (ok) out.assign(text, size);
++  JS_FreeCString(ctx, text);
++  if (!ok) JS_ThrowRangeError(ctx, "%s: string argument exceeds %zu bytes", call, limit);
++  return ok;
++}
++
++// ---------------------------------------------------------------------------
++// Per-plugin state
++// ---------------------------------------------------------------------------
++struct ResponseData {
++  std::vector<std::uint8_t> bytes;
++  std::vector<std::pair<std::string, std::string>> headers;
++  int status = 0;
++  std::string status_text;
++  JSValue array_buffer = JS_UNDEFINED;  // cached, owned by this struct
++};
++
++struct Timer {
++  std::uint32_t id = 0;
++  std::int64_t due_ms = 0;
++  std::int64_t interval_ms = 0;
++  bool repeat = false;
++  JSValue callback = JS_UNDEFINED;  // owned
++};
++
++struct PendingFetch {
++  std::uint32_t task_id = 0;
++  JSValue resolve = JS_UNDEFINED;  // owned
++  JSValue reject = JS_UNDEFINED;   // owned
++  std::int64_t started_ms = 0;
++};
++
++struct ActiveCall {
++  bool active = false;
++  bool waiting_for_start = false;
++  std::uint32_t id = 0;
++  std::string method;
++  std::string params_json;
++  bool sign_in = false;
++  std::int64_t deadline_ms = 0;
++  // Settled outcome, kept until the next call overwrites it so call_poll()
++  // stays idempotent.
++  CallState state = CallState::kPending;
++  std::string result_json;
++  std::string error_code;
++  std::string error_message;
++};
++
++enum class StartState { kNotStarted, kStarting, kReady, kFailed };
++
++// Module loader state: plugin_dir is the containment root for relative
++// imports. No resolution stack is needed: module names carry their
++// directory (see sandbox_module_loader).
++struct LoaderState {
++  std::string plugin_dir;
++};
++
++struct SandboxImpl {
++  Config config;
++  std::map<std::string, std::string> settings;  // key -> string value
++  std::map<std::string, std::string> storage;   // key -> JSON text
++  std::map<std::string, std::string> locales;   // text -> translation
++  std::vector<std::string> exports;             // from the install check
++  bool storage_dirty = false;
++
++  JSRuntime* rt = nullptr;
++  JSContext* ctx = nullptr;
++  StartState start_state = StartState::kNotStarted;
++  std::string start_error;
++  JSValue namespace_obj = JS_UNDEFINED;  // owned; the entry module namespace
++  JSValue start_promise = JS_UNDEFINED;  // owned; while kStarting
++  // The entry module's def, for JS_GetModuleNamespace after evaluation.
++  // The module evaluation promise fulfills with undefined, NOT the
++  // namespace (js_evaluate_module resolves it with JS_UNDEFINED), so the
++  // namespace must be fetched from the def. The def is owned by the
++  // runtime's loaded-modules list and stays alive while rt is alive.
++  JSModuleDef* entry_def = nullptr;
++  std::int64_t start_deadline_ms = 0;
++
++  JSClassID response_class_id = 0;
++  JSValue invoke_helper = JS_UNDEFINED;     // owned; __sandboxInvoke
++  JSValue ok_fn = JS_UNDEFINED;             // owned; call ok callback
++  JSValue bad_fn = JS_UNDEFINED;            // owned; call bad callback
++  JSValue text_decoder_ctor = JS_UNDEFINED;  // owned; TextDecoder constructor
++
++  ActiveCall call;
++  std::uint32_t next_call_id = 1;
++  std::size_t host_calls = 0;
++  std::int64_t deadline_ms = 0;  // interrupt deadline; 0 = no deadline
++  bool interrupt_fired = false;
++  bool discard_pending = false;
++  std::string discard_reason;
++
++  std::vector<Timer> timers;
++  std::uint32_t next_timer_id = 1;
++  std::vector<PendingFetch> fetches;
++
++  LoaderState loader_state;  // module loader resolution state
++
++  bool fault_disabled = false;
++  std::vector<std::int64_t> rebuild_times_ms;
++
++  bool sign_in_pending = false;
++  std::string sign_in_qr;
++  std::string sign_in_text;
++};
++
++// All live sandboxes, for pump_all(). Owned by the caller via create/destroy.
++std::vector<SandboxImpl*>& live_sandboxes() {
++  static std::vector<SandboxImpl*> sandboxes;
++  return sandboxes;
++}
++
++// ---------------------------------------------------------------------------
++// JSON files, parsed with a throwaway QuickJS runtime (no hand-rolled parser)
++// ---------------------------------------------------------------------------
++bool parse_json_object_file(const std::string& path, std::map<std::string, std::string>& out,
++                            bool strings_only, std::string& error) {
++  std::string bytes;
++  if (!read_file(path, kMaxModuleBytes, bytes, error)) return false;
++  JSRuntime* rt = JS_NewRuntime2(js_heap_functions(), nullptr);
++  if (!rt) { error = "cannot create a runtime to parse " + path; return false; }
++  JSContext* ctx = JS_NewContextRaw(rt);
++  if (!ctx) { JS_FreeRuntime(rt); error = "cannot create a context to parse " + path; return false; }
++  JS_AddIntrinsicBaseObjects(ctx);
++  JS_AddIntrinsicJSON(ctx);
++  bool ok = false;
++  JSValue parsed = JS_ParseJSON(ctx, bytes.data(), bytes.size(), path.c_str());
++  if (JS_IsException(parsed)) {
++    error = "invalid JSON in " + path + ": " + take_exception_message(ctx);
++  } else if (!JS_IsObject(parsed)) {
++    error = "expected a JSON object in " + path;
++  } else {
++    JSPropertyEnum* names = nullptr;
++    std::uint32_t count = 0;
++    if (JS_GetOwnPropertyNames(ctx, &names, &count, parsed,
++                               JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) != 0) {
++      error = "cannot enumerate " + path;
++    } else {
++      ok = true;
++      for (std::uint32_t i = 0; i < count; ++i) {
++        Value key{ctx, JS_AtomToString(ctx, names[i].atom)};
++        Value value{ctx, JS_GetProperty(ctx, parsed, names[i].atom)};
++        const char* key_text = JS_ToCString(ctx, key.value);
++        if (!key_text) { ok = false; error = "cannot read a key in " + path; break; }
++        std::string key_str(key_text);
++        JS_FreeCString(ctx, key_text);
++        if (strings_only) {
++          if (!JS_IsString(value.value)) { ok = false; error = "expected string values in " + path; break; }
++          std::string v;
++          if (!string_arg(ctx, value.value, "settings", v)) { ok = false; error = "bad value in " + path; break; }
++          out[key_str] = v;
++        } else {
++          Value json{ctx, JS_JSONStringify(ctx, value.value, JS_UNDEFINED, JS_UNDEFINED)};
++          if (JS_IsException(json.value)) { ok = false; error = "value in " + path + " is not JSON-serializable"; break; }
++          std::size_t size = 0;
++          const char* text = JS_ToCStringLen(ctx, &size, json.value);
++          if (!text) { ok = false; error = "cannot read a value in " + path; break; }
++          out[key_str] = std::string(text, size);
++          JS_FreeCString(ctx, text);
++        }
++        JS_FreeAtom(ctx, names[i].atom);
++      }
++      js_free(ctx, names);
++    }
++  }
++  JS_FreeValue(ctx, parsed);
++  JS_FreeContext(ctx);
++  JS_FreeRuntime(rt);
++  return ok;
++}
++
++bool parse_json_object_text(const std::string& text, std::map<std::string, std::string>& out,
++                            bool strings_only, std::string& error) {
++  JSRuntime* rt = JS_NewRuntime2(js_heap_functions(), nullptr);
++  if (!rt) { error = "cannot create a runtime to parse JSON"; return false; }
++  JSContext* ctx = JS_NewContextRaw(rt);
++  if (!ctx) { JS_FreeRuntime(rt); error = "cannot create a context to parse JSON"; return false; }
++  JS_AddIntrinsicBaseObjects(ctx);
++  JS_AddIntrinsicJSON(ctx);
++  bool ok = false;
++  JSValue parsed = JS_ParseJSON(ctx, text.data(), text.size(), "<settings>");
++  if (JS_IsException(parsed)) {
++    error = "invalid JSON: " + take_exception_message(ctx);
++  } else if (!JS_IsObject(parsed)) {
++    error = "settings must be a JSON object";
++  } else {
++    JSPropertyEnum* names = nullptr;
++    std::uint32_t count = 0;
++    if (JS_GetOwnPropertyNames(ctx, &names, &count, parsed,
++                               JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) != 0) {
++      error = "cannot enumerate settings";
++    } else {
++      ok = true;
++      for (std::uint32_t i = 0; i < count; ++i) {
++        Value key{ctx, JS_AtomToString(ctx, names[i].atom)};
++        Value value{ctx, JS_GetProperty(ctx, parsed, names[i].atom)};
++        const char* key_text = JS_ToCString(ctx, key.value);
++        if (!key_text) { ok = false; error = "cannot read a settings key"; break; }
++        std::string key_str(key_text);
++        JS_FreeCString(ctx, key_text);
++        if (strings_only) {
++          if (!JS_IsString(value.value)) { ok = false; error = "settings values must be strings"; break; }
++          std::string v;
++          if (!string_arg(ctx, value.value, "settings", v)) { ok = false; error = "bad settings value"; break; }
++          out[key_str] = v;
++        } else {
++          Value json{ctx, JS_JSONStringify(ctx, value.value, JS_UNDEFINED, JS_UNDEFINED)};
++          if (JS_IsException(json.value)) { ok = false; error = "settings value is not JSON-serializable"; break; }
++          std::size_t size = 0;
++          const char* text = JS_ToCStringLen(ctx, &size, json.value);
++          if (!text) { ok = false; error = "cannot read a settings value"; break; }
++          out[key_str] = std::string(text, size);
++          JS_FreeCString(ctx, text);
++        }
++        JS_FreeAtom(ctx, names[i].atom);
++      }
++      js_free(ctx, names);
++    }
++  }
++  JS_FreeValue(ctx, parsed);
++  JS_FreeContext(ctx);
++  JS_FreeRuntime(rt);
++  return ok;
++}
++
++// ---------------------------------------------------------------------------
++// Context assembly
++// ---------------------------------------------------------------------------
++int interrupt_handler(JSRuntime* rt, void* opaque) {
++  (void)rt;
++  auto* sb = static_cast<SandboxImpl*>(opaque);
++  if (sb->deadline_ms != 0 && now_ms() > sb->deadline_ms) {
++    sb->interrupt_fired = true;
++    return 1;
++  }
++  return 0;
++}
++
++JSValue date_now(JSContext* ctx, JSValueConst, int, JSValueConst*) {
++  return JS_NewFloat64(ctx, static_cast<double>(wall_ms()));
++}
++
++JSValue performance_now(JSContext* ctx, JSValueConst, int, JSValueConst*) {
++  return JS_NewFloat64(ctx, static_cast<double>(now_ms()));
++}
++
++// Creates the plugin runtime + context. Mirrors er_js_new_context() with
++// ER_JS_INTRINSIC_TYPED_ARRAYS | ER_JS_INTRINSIC_BIGINT (see the file
++// header); deliberately installs no EVAL, DATE, PROXY or WEAK_REF intrinsic.
++bool create_context(SandboxImpl* sb, std::string& error) {
++  JSRuntime* rt = JS_NewRuntime2(js_heap_functions(), nullptr);
++  if (!rt) { error = "cannot create a QuickJS runtime"; return false; }
++  JS_SetMemoryLimit(rt, kMemoryLimit);
++  JS_SetMaxStackSize(rt, kMaxStackSize);
++  JS_SetInterruptHandler(rt, interrupt_handler, sb);
++  JS_SetRuntimeOpaque(rt, sb);
++  JSContext* ctx = JS_NewContextRaw(rt);
++  if (!ctx) {
++    JS_FreeRuntime(rt);
++    error = "cannot create a QuickJS context";
++    return false;
++  }
++  // Intrinsic set mirrors er_js_new_context(rt, TYPED_ARRAYS | BIGINT) with
++  // two deliberate differences, both verified against quickjs-ng 0.15.0:
++  // - BigInt is NOT added again here: JS_AddIntrinsicBaseObjects already
++  //   installs it (quickjs.c, end of JS_AddIntrinsicBaseObjects). Calling
++  //   JS_AddIntrinsicBigInt a second time leaks the first BigInt prototype:
++  //   JS_NewCConstructor overwrites ctx->class_proto[JS_CLASS_BIG_INT] with
++  //   a plain assignment, never freeing the old prototype, so JS_FreeRuntime
++  //   later aborts on a non-empty gc_obj_list. (er_js_new_context has the
++  //   same double-add, but the React runtime is never freed, so it never
++  //   shows there. The sandbox discards runtimes, so it must not double-add.)
++  // - Eval IS added: JS_AddIntrinsicEval is what installs the context's
++  //   eval hook, without which even C++ JS_Eval (prelude, module loading)
++  //   throws "eval is not supported". The global `eval` binding is deleted
++  //   just below, so plugin code cannot call eval(); the C++ hook stays.
++  JS_AddIntrinsicBaseObjects(ctx);
++  JS_AddIntrinsicRegExp(ctx);
++  JS_AddIntrinsicJSON(ctx);
++  JS_AddIntrinsicMapSet(ctx);
++  JS_AddIntrinsicPromise(ctx);
++  JS_AddIntrinsicTypedArrays(ctx);
++  JS_AddIntrinsicEval(ctx);
++  JS_SetContextOpaque(ctx, sb);
++  JS_UpdateStackTop(rt);
++
++  // performance.now() on the monotonic clock; Date.now() only, no Date object.
++  {
++    Value global{ctx, JS_GetGlobalObject(ctx)};
++    // No JS eval() for plugin code: remove the global binding (the C++
++    // eval hook installed above is unaffected).
++    JSAtom eval_atom = JS_NewAtom(ctx, "eval");
++    JS_DeleteProperty(ctx, global.value, eval_atom, 0);
++    JS_FreeAtom(ctx, eval_atom);
++    Value perf{ctx, JS_NewObject(ctx)};
++    JS_SetPropertyStr(ctx, perf.value, "now", JS_NewCFunction(ctx, performance_now, "now", 0));
++    JS_SetPropertyStr(ctx, global.value, "performance", JS_DupValue(ctx, perf.value));
++    Value date{ctx, JS_NewObject(ctx)};
++    // `new Date()` must fail clearly rather than silently half-work, so Date
++    // is a plain object with only now(), not a constructor.
++    JS_SetPropertyStr(ctx, date.value, "now", JS_NewCFunction(ctx, date_now, "now", 0));
++    JS_SetPropertyStr(ctx, global.value, "Date", JS_DupValue(ctx, date.value));
++  }
++  sb->rt = rt;
++  sb->ctx = ctx;
++  return true;
++}
++
++JSValue console_log(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
++  auto* sb = static_cast<SandboxImpl*>(JS_GetContextOpaque(ctx));
++  std::string line = "plugin ";
++  line += sb ? sb->config.id : "?";
++  line += ":";
++  for (int i = 0; i < argc; ++i) {
++    line += " ";
++    std::size_t size = 0;
++    const char* text = JS_ToCStringLen(ctx, &size, argv[i]);
++    if (text) { line.append(text, size); JS_FreeCString(ctx, text); }
++    else line += "[unprintable]";
++  }
++  log_line("%s", line.c_str());
++  return JS_UNDEFINED;
++}
++
++void install_console(SandboxImpl* sb) {
++  JSContext* ctx = sb->ctx;
++  Value global{ctx, JS_GetGlobalObject(ctx)};
++  Value console{ctx, JS_NewObject(ctx)};
++  JSValue log = JS_NewCFunction(ctx, console_log, "log", 1);
++  JS_DefinePropertyValueStr(ctx, console.value, "log", JS_DupValue(ctx, log),
++                            JS_PROP_ENUMERABLE);
++  JS_DefinePropertyValueStr(ctx, console.value, "info", JS_DupValue(ctx, log),
++                            JS_PROP_ENUMERABLE);
++  JS_DefinePropertyValueStr(ctx, console.value, "warn", JS_DupValue(ctx, log),
++                            JS_PROP_ENUMERABLE);
++  JS_DefinePropertyValueStr(ctx, console.value, "error", log, JS_PROP_ENUMERABLE);
++  JS_PreventExtensions(ctx, console.value);
++  // Ownership: JS_SetPropertyStr consumes the value when it creates the
++  // property (JS_DefinePropertyValue frees it), so pass a duplicate; the
++  // Value wrapper still owns the original.
++  JS_SetPropertyStr(ctx, global.value, "console", JS_DupValue(ctx, console.value));
++}
++
++SandboxImpl* sandbox_from_ctx(JSContext* ctx) {
++  return static_cast<SandboxImpl*>(JS_GetContextOpaque(ctx));
++}
++
++// Counts one host call against the per-call budget. Returns false (and
++// throws) when the budget is exhausted; the caller then returns JS_EXCEPTION.
++bool charge_host_call(JSContext* ctx, SandboxImpl* sb, const char* call) {
++  if (++sb->host_calls > kMaxHostCallsPerCall) {
++    sb->discard_pending = true;
++    sb->discard_reason = "host call budget exceeded";
++    JS_ThrowRangeError(ctx, "%s: host call budget exceeded (%zu calls)", call,
++                       kMaxHostCallsPerCall);
++    return false;
++  }
++  return true;
++}
++
++JSValue host_setting(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
++  auto* sb = sandbox_from_ctx(ctx);
++  if (!sb || !charge_host_call(ctx, sb, "host.setting")) return JS_EXCEPTION;
++  if (argc < 1) return JS_ThrowTypeError(ctx, "host.setting: expected a key");
++  std::string key;
++  if (!string_arg(ctx, argv[0], "host.setting", key, 1024)) return JS_EXCEPTION;
++  const auto found = sb->settings.find(key);
++  return found == sb->settings.end()
++             ? JS_NewString(ctx, "")
++             : JS_NewStringLen(ctx, found->second.data(), found->second.size());
++}
++
++JSValue host_storage_get(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
++  auto* sb = sandbox_from_ctx(ctx);
++  if (!sb || !charge_host_call(ctx, sb, "host.storage.get")) return JS_EXCEPTION;
++  if (argc < 1) return JS_ThrowTypeError(ctx, "host.storage.get: expected a key");
++  std::string key;
++  if (!string_arg(ctx, argv[0], "host.storage.get", key, 1024)) return JS_EXCEPTION;
++  const auto found = sb->storage.find(key);
++  if (found == sb->storage.end()) return JS_UNDEFINED;
++  JSValue value = JS_ParseJSON(ctx, found->second.data(), found->second.size(), "<storage>");
++  if (JS_IsException(value)) {
++    JS_FreeValue(ctx, value);
++    return JS_UNDEFINED;
++  }
++  return value;
++}
++
++JSValue host_storage_set(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
++  auto* sb = sandbox_from_ctx(ctx);
++  if (!sb || !charge_host_call(ctx, sb, "host.storage.set")) return JS_EXCEPTION;
++  if (argc < 2) return JS_ThrowTypeError(ctx, "host.storage.set: expected a key and a value");
++  std::string key;
++  if (!string_arg(ctx, argv[0], "host.storage.set", key, 1024)) return JS_EXCEPTION;
++  Value json{ctx, JS_JSONStringify(ctx, argv[1], JS_UNDEFINED, JS_UNDEFINED)};
++  if (JS_IsException(json.value)) {
++    JS_FreeValue(ctx, json.value);
++    return JS_ThrowTypeError(ctx, "host.storage.set: value is not JSON-serializable");
++  }
++  std::size_t size = 0;
++  const char* text = JS_ToCStringLen(ctx, &size, json.value);
++  if (!text) return JS_EXCEPTION;
++  if (size > kMaxStringArg) {
++    JS_FreeCString(ctx, text);
++    return JS_ThrowRangeError(ctx, "host.storage.set: value exceeds %zu bytes", kMaxStringArg);
++  }
++  sb->storage[key] = std::string(text, size);
++  JS_FreeCString(ctx, text);
++  sb->storage_dirty = true;
++  return JS_UNDEFINED;
++}
++
++JSValue host_storage_remove(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
++  auto* sb = sandbox_from_ctx(ctx);
++  if (!sb || !charge_host_call(ctx, sb, "host.storage.remove")) return JS_EXCEPTION;
++  if (argc < 1) return JS_ThrowTypeError(ctx, "host.storage.remove: expected a key");
++  std::string key;
++  if (!string_arg(ctx, argv[0], "host.storage.remove", key, 1024)) return JS_EXCEPTION;
++  if (sb->storage.erase(key)) sb->storage_dirty = true;
++  return JS_UNDEFINED;
++}
++
++JSValue host_crypto_md5(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
++  auto* sb = sandbox_from_ctx(ctx);
++  if (!sb || !charge_host_call(ctx, sb, "host.crypto.md5")) return JS_EXCEPTION;
++  if (argc < 1) return JS_ThrowTypeError(ctx, "host.crypto.md5: expected a string");
++  std::string text;
++  if (!string_arg(ctx, argv[0], "host.crypto.md5", text)) return JS_EXCEPTION;
++  const std::string hex = md5_hex(text);
++  return JS_NewStringLen(ctx, hex.data(), hex.size());
++}
++
++JSValue host_t(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
++  auto* sb = sandbox_from_ctx(ctx);
++  if (!sb || !charge_host_call(ctx, sb, "host.t")) return JS_EXCEPTION;
++  if (argc < 1) return JS_ThrowTypeError(ctx, "host.t: expected a string");
++  std::string text;
++  if (!string_arg(ctx, argv[0], "host.t", text, 1024 * 1024)) return JS_EXCEPTION;
++  const auto found = sb->locales.find(text);
++  const std::string& out = found == sb->locales.end() ? text : found->second;
++  return JS_NewStringLen(ctx, out.data(), out.size());
++}
++
++JSValue host_language(JSContext* ctx, JSValueConst, int, JSValueConst*) {
++  auto* sb = sandbox_from_ctx(ctx);
++  if (!sb || !charge_host_call(ctx, sb, "host.language")) return JS_EXCEPTION;
++  return JS_NewString(ctx, sb->config.language.c_str());
++}
++
++JSValue host_sign_in_prompt(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
++  auto* sb = sandbox_from_ctx(ctx);
++  if (!sb || !charge_host_call(ctx, sb, "host.signInPrompt")) return JS_EXCEPTION;
++  if (argc < 1 || !JS_IsObject(argv[0]))
++    return JS_ThrowTypeError(ctx, "host.signInPrompt: expected an object {qr, text}");
++  Value qr{ctx, JS_GetPropertyStr(ctx, argv[0], "qr")};
++  Value text{ctx, JS_GetPropertyStr(ctx, argv[0], "text")};
++  std::string qr_url, prompt_text;
++  if (!JS_IsUndefined(qr.value) && !string_arg(ctx, qr.value, "host.signInPrompt.qr", qr_url, 8192))
++    return JS_EXCEPTION;
++  if (!JS_IsUndefined(text.value) &&
++      !string_arg(ctx, text.value, "host.signInPrompt.text", prompt_text, 4096))
++    return JS_EXCEPTION;
++  sb->sign_in_qr = qr_url;
++  sb->sign_in_text = prompt_text;
++  sb->sign_in_pending = true;
++  return JS_UNDEFINED;
++}
++
++// Defines a frozen data property: non-writable, non-configurable, enumerable.
++void freeze_prop(JSContext* ctx, JSValueConst obj, const char* name, JSValue value) {
++  JS_DefinePropertyValueStr(ctx, obj, name, value, JS_PROP_ENUMERABLE);
++}
++
++void install_host(SandboxImpl* sb) {
++  JSContext* ctx = sb->ctx;
++  Value global{ctx, JS_GetGlobalObject(ctx)};
++  Value host{ctx, JS_NewObject(ctx)};
++  Value storage{ctx, JS_NewObject(ctx)};
++  JS_DefinePropertyValueStr(ctx, storage.value, "get",
++                            JS_NewCFunction(ctx, host_storage_get, "get", 1),
++                            JS_PROP_ENUMERABLE);
++  JS_DefinePropertyValueStr(ctx, storage.value, "set",
++                            JS_NewCFunction(ctx, host_storage_set, "set", 2),
++                            JS_PROP_ENUMERABLE);
++  JS_DefinePropertyValueStr(ctx, storage.value, "remove",
++                            JS_NewCFunction(ctx, host_storage_remove, "remove", 1),
++                            JS_PROP_ENUMERABLE);
++  JS_PreventExtensions(ctx, storage.value);
++  Value crypto{ctx, JS_NewObject(ctx)};
++  JS_DefinePropertyValueStr(ctx, crypto.value, "md5",
++                            JS_NewCFunction(ctx, host_crypto_md5, "md5", 1),
++                            JS_PROP_ENUMERABLE);
++  JS_PreventExtensions(ctx, crypto.value);
++  freeze_prop(ctx, host.value, "setting", JS_NewCFunction(ctx, host_setting, "setting", 1));
++  freeze_prop(ctx, host.value, "storage", JS_DupValue(ctx, storage.value));
++  freeze_prop(ctx, host.value, "crypto", JS_DupValue(ctx, crypto.value));
++  freeze_prop(ctx, host.value, "t", JS_NewCFunction(ctx, host_t, "t", 1));
++  freeze_prop(ctx, host.value, "language", JS_NewCFunction(ctx, host_language, "language", 0));
++  freeze_prop(ctx, host.value, "signInPrompt",
++              JS_NewCFunction(ctx, host_sign_in_prompt, "signInPrompt", 1));
++  freeze_prop(ctx, host.value, "platform", JS_NewString(ctx, "ps5"));
++  freeze_prop(ctx, host.value, "arch", JS_NewString(ctx, kArch));
++  JS_PreventExtensions(ctx, host.value);
++  // Ownership: see install_console — pass a duplicate, the Value wrapper
++  // still owns the original.
++  JS_SetPropertyStr(ctx, global.value, "host", JS_DupValue(ctx, host.value));
++  // Deliberately NOT installed: host.spawn, host.webSignIn,
++  // host.waitForRedirect, host.openURL, host.removeDataDir, host.dir,
++  // host.dataDir, host.crypto.aesEcbEncrypt.
++}
++
++// ---------------------------------------------------------------------------
++// JS shims (pure JS prelude, evaluated before plugin code; returns the
++// mygo-style call helper). TextEncoder/TextDecoder are UTF-8 over
++// Uint8Array; atob/btoa are Latin-1 base64. No URL in v1 (kugou-lite does
++// not use it).
++// ---------------------------------------------------------------------------
++const char* kPrelude = R"JS((function () {
++  "use strict";
++  function utf8Encode(str) {
++    var bytes = [];
++    for (var i = 0; i < str.length; i++) {
++      var cp = str.charCodeAt(i);
++      if (cp >= 0xd800 && cp <= 0xdbff) {
++        if (i + 1 < str.length) {
++          var lo = str.charCodeAt(i + 1);
++          if (lo >= 0xdc00 && lo <= 0xdfff) { cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00); i++; }
++          else cp = 0xfffd;
++        } else cp = 0xfffd;
++      } else if (cp >= 0xdc00 && cp <= 0xdfff) cp = 0xfffd;
++      if (cp < 0x80) bytes.push(cp);
++      else if (cp < 0x800) { bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f)); }
++      else if (cp < 0x10000) { bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f)); }
++      else bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
++    }
++    return new Uint8Array(bytes);
++  }
++  function utf8Decode(bytes, fatal) {
++    var out = "";
++    var i = 0;
++    function fail() {
++      if (fatal) throw new TypeError("TextDecoder: invalid UTF-8");
++      out += "\ufffd";
++      i += 1;
++    }
++    while (i < bytes.length) {
++      var b0 = bytes[i];
++      if (b0 < 0x80) { out += String.fromCharCode(b0); i++; continue; }
++      var need = 0, cp = 0, min = 0;
++      if ((b0 & 0xe0) === 0xc0) { need = 1; cp = b0 & 0x1f; min = 0x80; }
++      else if ((b0 & 0xf0) === 0xe0) { need = 2; cp = b0 & 0x0f; min = 0x800; }
++      else if ((b0 & 0xf8) === 0xf0) { need = 3; cp = b0 & 0x07; min = 0x10000; }
++      else { fail(); continue; }
++      var ok = true;
++      for (var j = 1; j <= need; j++) {
++        if (i + j >= bytes.length || (bytes[i + j] & 0xc0) !== 0x80) { ok = false; break; }
++      }
++      if (!ok) { fail(); continue; }
++      for (j = 1; j <= need; j++) cp = (cp << 6) | (bytes[i + j] & 0x3f);
++      if (cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) { fail(); continue; }
++      if (cp < 0x10000) out += String.fromCharCode(cp);
++      else { cp -= 0x10000; out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff)); }
++      i += need + 1;
++    }
++    return out;
++  }
++  function TextEncoder() {}
++  TextEncoder.prototype.encode = function (input) {
++    return utf8Encode(String(input === undefined ? "" : input));
++  };
++  Object.defineProperty(TextEncoder.prototype, "encoding", { get: function () { return "utf-8"; } });
++  function TextDecoder(label, options) {
++    if (label !== undefined && label !== "utf-8" && label !== "utf8")
++      throw new RangeError("TextDecoder: only utf-8 is supported");
++    this._fatal = !!(options && options.fatal);
++  }
++  TextDecoder.prototype.decode = function (input) {
++    var bytes;
++    if (input === undefined) bytes = new Uint8Array(0);
++    else if (input instanceof ArrayBuffer) bytes = new Uint8Array(input);
++    else if (ArrayBuffer.isView(input)) bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
++    else throw new TypeError("TextDecoder.decode: expected an ArrayBuffer or typed array");
++    return utf8Decode(bytes, this._fatal);
++  };
++  Object.defineProperty(TextDecoder.prototype, "encoding", { get: function () { return "utf-8"; } });
++  Object.defineProperty(TextDecoder.prototype, "fatal", { get: function () { return this._fatal; } });
++  globalThis.TextEncoder = TextEncoder;
++  globalThis.TextDecoder = TextDecoder;
++  var B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++  function atob(input) {
++    var str = String(input).replace(/[\t\n\f\r ]/g, "");
++    if (str.length % 4 === 1) throw new Error("atob: invalid base64 input");
++    var body = str;
++    var pad = 0;
++    while (body.charAt(body.length - 1) === "=") { body = body.slice(0, -1); pad++; }
++    if (pad > 2 || body.indexOf("=") !== -1) throw new Error("atob: invalid base64 input");
++    while (str.length % 4 !== 0) str += "=";
++    var out = "";
++    for (var i = 0; i < str.length; i += 4) {
++      var a = B64.indexOf(str.charAt(i));
++      var b = B64.indexOf(str.charAt(i + 1));
++      var c = str.charAt(i + 2) === "=" ? 0 : B64.indexOf(str.charAt(i + 2));
++      var d = str.charAt(i + 3) === "=" ? 0 : B64.indexOf(str.charAt(i + 3));
++      if (a < 0 || b < 0 || c < 0 || d < 0) throw new Error("atob: invalid base64 input");
++      var n = (a << 18) | (b << 12) | (c << 6) | d;
++      out += String.fromCharCode((n >> 16) & 0xff);
++      if (str.charAt(i + 2) !== "=") out += String.fromCharCode((n >> 8) & 0xff);
++      if (str.charAt(i + 3) !== "=") out += String.fromCharCode(n & 0xff);
++    }
++    return out;
++  }
++  function btoa(input) {
++    var str = String(input);
++    var out = "";
++    for (var i = 0; i < str.length; i += 3) {
++      var a = str.charCodeAt(i);
++      var b = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
++      var c = i + 2 < str.length ? str.charCodeAt(i + 2) : 0;
++      if (a > 0xff || b > 0xff || c > 0xff) throw new Error("btoa: character out of Latin-1 range");
++      var n = (a << 16) | (b << 8) | c;
++      out += B64[(n >> 18) & 63] + B64[(n >> 12) & 63];
++      out += i + 1 < str.length ? B64[(n >> 6) & 63] : "=";
++      out += i + 2 < str.length ? B64[n & 63] : "=";
++    }
++    return out;
++  }
++  globalThis.atob = atob;
++  globalThis.btoa = btoa;
++  // mygo helperBody, verbatim in shape: unifies sync/async exports into
++  // ok/bad callbacks. ok/bad are native functions supplied per call.
++  function invoke(fn, arg, ok, bad) {
++    function fail(e) {
++      if (e !== null && typeof e === "object") bad(String(e.code || ""), String(e.message || ""));
++      else bad("", String(e));
++    }
++    try {
++      Promise.resolve(fn(arg)).then(
++        function (r) { ok(r === undefined ? null : r); },
++        fail
++      );
++    } catch (e) { fail(e); }
++  }
++  return invoke;
++})())JS";
++
++bool install_shims(SandboxImpl* sb, std::string& error) {
++  JSContext* ctx = sb->ctx;
++  JSValue helper = JS_Eval(ctx, kPrelude, std::strlen(kPrelude), "<sandbox-shims>",
++                           JS_EVAL_TYPE_GLOBAL);
++  if (JS_IsException(helper)) {
++    error = "cannot install JS shims: " + take_exception_message(ctx);
++    return false;
++  }
++  if (!JS_IsFunction(ctx, helper)) {
++    JS_FreeValue(ctx, helper);
++    error = "JS shims did not return the call helper";
++    return false;
++  }
++  sb->invoke_helper = helper;
++  Value global{ctx, JS_GetGlobalObject(ctx)};
++  Value decoder{ctx, JS_GetPropertyStr(ctx, global.value, "TextDecoder")};
++  if (!JS_IsFunction(ctx, decoder.value)) {
++    error = "JS shims did not install TextDecoder";
++    return false;
++  }
++  sb->text_decoder_ctor = JS_DupValue(ctx, decoder.value);
++  return true;
++}
++
++// ---------------------------------------------------------------------------
++// Timers (sandbox-owned queue; the bridge's static timer pool is untouched)
++// ---------------------------------------------------------------------------
++JSValue timer_set(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, bool repeat) {
++  auto* sb = sandbox_from_ctx(ctx);
++  const char* call = repeat ? "setInterval" : "setTimeout";
++  if (!sb) return JS_ThrowTypeError(ctx, "%s: no sandbox", call);
++  if (argc < 1 || !JS_IsFunction(ctx, argv[0]))
++    return JS_ThrowTypeError(ctx, "%s: expected a function", call);
++  double ms = 0;
++  if (argc >= 2 && !JS_IsUndefined(argv[1])) {
++    if (JS_ToFloat64(ctx, &ms, argv[1])) return JS_EXCEPTION;
++    if (!std::isfinite(ms) || ms < 0) ms = 0;
++    if (ms > 3600000) ms = 3600000;
++  }
++  if (sb->timers.size() >= kMaxTimers)
++    return JS_ThrowRangeError(ctx, "%s: too many timers (max %zu)", call, kMaxTimers);
++  Timer timer;
++  timer.id = sb->next_timer_id++;
++  timer.due_ms = now_ms() + static_cast<std::int64_t>(ms);
++  timer.interval_ms = static_cast<std::int64_t>(ms);
++  timer.repeat = repeat;
++  timer.callback = JS_DupValue(ctx, argv[0]);
++  sb->timers.push_back(timer);
++  return JS_NewUint32(ctx, timer.id);
++}
++
++JSValue timer_set_timeout(JSContext* ctx, JSValueConst self, int argc, JSValueConst* argv) {
++  return timer_set(ctx, self, argc, argv, false);
++}
++JSValue timer_set_interval(JSContext* ctx, JSValueConst self, int argc, JSValueConst* argv) {
++  return timer_set(ctx, self, argc, argv, true);
++}
++
++JSValue timer_clear(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
++  auto* sb = sandbox_from_ctx(ctx);
++  if (!sb) return JS_UNDEFINED;
++  if (argc < 1) return JS_UNDEFINED;
++  std::uint32_t id = 0;
++  if (JS_ToUint32(ctx, &id, argv[0])) return JS_EXCEPTION;
++  for (auto it = sb->timers.begin(); it != sb->timers.end(); ++it) {
++    if (it->id == id) {
++      JS_FreeValue(ctx, it->callback);
++      sb->timers.erase(it);
++      break;
++    }
++  }
++  return JS_UNDEFINED;
++}
++
++void install_timers(SandboxImpl* sb) {
++  JSContext* ctx = sb->ctx;
++  Value global{ctx, JS_GetGlobalObject(ctx)};
++  JS_SetPropertyStr(ctx, global.value, "setTimeout",
++                    JS_NewCFunction(ctx, timer_set_timeout, "setTimeout", 2));
++  JS_SetPropertyStr(ctx, global.value, "setInterval",
++                    JS_NewCFunction(ctx, timer_set_interval, "setInterval", 2));
++  JS_SetPropertyStr(ctx, global.value, "clearTimeout",
++                    JS_NewCFunction(ctx, timer_clear, "clearTimeout", 1));
++  JS_SetPropertyStr(ctx, global.value, "clearInterval",
++                    JS_NewCFunction(ctx, timer_clear, "clearInterval", 1));
++}
++
++// ---------------------------------------------------------------------------
++// fetch + the Response class
++// ---------------------------------------------------------------------------
++const char* reason_phrase(int status) {
++  switch (status) {
++    case 200: return "OK";
++    case 201: return "Created";
++    case 204: return "No Content";
++    case 301: return "Moved Permanently";
++    case 302: return "Found";
++    case 304: return "Not Modified";
++    case 400: return "Bad Request";
++    case 401: return "Unauthorized";
++    case 403: return "Forbidden";
++    case 404: return "Not Found";
++    case 405: return "Method Not Allowed";
++    case 429: return "Too Many Requests";
++    case 500: return "Internal Server Error";
++    case 502: return "Bad Gateway";
++    case 503: return "Service Unavailable";
++    case 504: return "Gateway Timeout";
++    default: return "";
++  }
++}
++
++void response_finalizer(JSRuntime* rt, JSValue val) {
++  auto* sb = static_cast<SandboxImpl*>(JS_GetRuntimeOpaque(rt));
++  if (!sb) return;
++  auto* data = static_cast<ResponseData*>(JS_GetOpaque(val, sb->response_class_id));
++  if (!data) return;
++  if (!JS_IsUndefined(data->array_buffer)) JS_FreeValueRT(rt, data->array_buffer);
++  delete data;
++}
++
++ResponseData* response_data(JSContext* ctx, JSValueConst this_val) {
++  auto* sb = sandbox_from_ctx(ctx);
++  if (!sb) return nullptr;
++  return static_cast<ResponseData*>(JS_GetOpaque2(ctx, this_val, sb->response_class_id));
++}
++
++// Calls resolve/reject with `value`; takes ownership of fns and `value`'s
++// reference. Returns the promise.
++JSValue settle_promise(JSContext* ctx, JSValue promise, JSValue* fns, bool reject,
++                       JSValue value) {
++  JSValue result = JS_Call(ctx, fns[reject ? 1 : 0], JS_UNDEFINED, 1, &value);
++  JS_FreeValue(ctx, result);
++  JS_FreeValue(ctx, value);
++  JS_FreeValue(ctx, fns[0]);
++  JS_FreeValue(ctx, fns[1]);
++  return promise;
++}
++
++JSValue response_array_buffer_value(JSContext* ctx, ResponseData* data) {
++  if (JS_IsUndefined(data->array_buffer)) {
++    static const std::uint8_t kEmpty = 0;
++    const std::uint8_t* bytes = data->bytes.empty() ? &kEmpty : data->bytes.data();
++    data->array_buffer = JS_NewArrayBufferCopy(ctx, bytes, data->bytes.size());
++    if (JS_IsException(data->array_buffer)) {
++      JSValue exception = data->array_buffer;
++      data->array_buffer = JS_UNDEFINED;
++      return exception;
++    }
++  }
++  return JS_DupValue(ctx, data->array_buffer);
++}
++
++JSValue response_decode_text(JSContext* ctx, SandboxImpl* sb, ResponseData* data) {
++  JSValue bytes = response_array_buffer_value(ctx, data);
++  if (JS_IsException(bytes)) return bytes;
++  JSValue decoder = JS_CallConstructor(ctx, sb->text_decoder_ctor, 0, nullptr);
++  if (JS_IsException(decoder)) {
++    JS_FreeValue(ctx, bytes);
++    return decoder;
++  }
++  JSValue decode = JS_GetPropertyStr(ctx, decoder, "decode");
++  JSValue text = JS_IsException(decode)
++                     ? decode
++                     : JS_Call(ctx, decode, decoder, 1, &bytes);
++  JS_FreeValue(ctx, bytes);
++  JS_FreeValue(ctx, decode);
++  JS_FreeValue(ctx, decoder);
++  return text;
++}
++
++JSValue response_text(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
++  auto* sb = sandbox_from_ctx(ctx);
++  ResponseData* data = response_data(ctx, this_val);
++  if (!sb || !data) return JS_ThrowTypeError(ctx, "Response.text: invalid receiver");
++  JSValue fns[2];
++  JSValue promise = JS_NewPromiseCapability(ctx, fns);
++  if (JS_IsException(promise)) return JS_EXCEPTION;
++  JSValue text = response_decode_text(ctx, sb, data);
++  if (JS_IsException(text)) {
++    JSValue exception = JS_GetException(ctx);
++    JS_FreeValue(ctx, text);
++    return settle_promise(ctx, promise, fns, true, exception);
++  }
++  return settle_promise(ctx, promise, fns, false, text);
++}
++
++JSValue response_json(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
++  auto* sb = sandbox_from_ctx(ctx);
++  ResponseData* data = response_data(ctx, this_val);
++  if (!sb || !data) return JS_ThrowTypeError(ctx, "Response.json: invalid receiver");
++  JSValue fns[2];
++  JSValue promise = JS_NewPromiseCapability(ctx, fns);
++  if (JS_IsException(promise)) return JS_EXCEPTION;
++  JSValue text = response_decode_text(ctx, sb, data);
++  if (JS_IsException(text)) {
++    JSValue exception = JS_GetException(ctx);
++    JS_FreeValue(ctx, text);
++    return settle_promise(ctx, promise, fns, true, exception);
++  }
++  std::size_t size = 0;
++  const char* bytes = JS_ToCStringLen(ctx, &size, text);
++  JSValue parsed = bytes ? JS_ParseJSON(ctx, bytes, size, "<json>") : JS_EXCEPTION;
++  if (bytes) JS_FreeCString(ctx, bytes);
++  JS_FreeValue(ctx, text);
++  if (JS_IsException(parsed)) {
++    JSValue exception = JS_GetException(ctx);
++    JS_FreeValue(ctx, parsed);
++    return settle_promise(ctx, promise, fns, true, exception);
++  }
++  return settle_promise(ctx, promise, fns, false, parsed);
++}
++
++JSValue response_array_buffer(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
++  auto* sb = sandbox_from_ctx(ctx);
++  ResponseData* data = response_data(ctx, this_val);
++  if (!sb || !data)
++    return JS_ThrowTypeError(ctx, "Response.arrayBuffer: invalid receiver");
++  JSValue fns[2];
++  JSValue promise = JS_NewPromiseCapability(ctx, fns);
++  if (JS_IsException(promise)) return JS_EXCEPTION;
++  JSValue bytes = response_array_buffer_value(ctx, data);
++  if (JS_IsException(bytes)) {
++    JSValue exception = JS_GetException(ctx);
++    JS_FreeValue(ctx, bytes);
++    return settle_promise(ctx, promise, fns, true, exception);
++  }
++  return settle_promise(ctx, promise, fns, false, bytes);
++}
++
++JSValue headers_get(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
++  if (argc < 1 || !JS_IsString(argv[0])) return JS_NULL;
++  std::size_t size = 0;
++  const char* text = JS_ToCStringLen(ctx, &size, argv[0]);
++  if (!text) return JS_EXCEPTION;
++  std::string name(text, size);
++  JS_FreeCString(ctx, text);
++  for (char& c : name)
++    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
++  Value value{ctx, JS_GetPropertyStr(ctx, this_val, name.c_str())};
++  if (JS_IsUndefined(value.value)) return JS_NULL;
++  return JS_DupValue(ctx, value.value);
++}
++
++bool register_response_class(SandboxImpl* sb, std::string& error) {
++  JSClassID id = 0;
++  JS_NewClassID(sb->rt, &id);
++  JSClassDef def{};
++  def.class_name = "SandboxResponse";
++  def.finalizer = response_finalizer;
++  if (JS_NewClass(sb->rt, id, &def) != 0) {
++    error = "cannot register the Response class";
++    return false;
++  }
++  sb->response_class_id = id;
++  JSContext* ctx = sb->ctx;
++  // JS_NewClass only registers the class: ctx->class_proto[id] stays NULL
++  // until the embedder installs a prototype with JS_SetClassProto.
++  // Without this, JS_GetClassProto returns null, the method installs below
++  // silently fail (setting a property on null), and Response instances come
++  // out with no text()/json()/arrayBuffer() methods.
++  Value proto{ctx, JS_NewObject(ctx)};
++  JS_SetClassProto(ctx, id, JS_DupValue(ctx, proto.value));
++  JS_SetPropertyStr(ctx, proto.value, "text",
++                    JS_NewCFunction(ctx, response_text, "text", 0));
++  JS_SetPropertyStr(ctx, proto.value, "json",
++                    JS_NewCFunction(ctx, response_json, "json", 0));
++  JS_SetPropertyStr(ctx, proto.value, "arrayBuffer",
++                    JS_NewCFunction(ctx, response_array_buffer, "arrayBuffer", 0));
++  return true;
++}
++
++JSValue make_response(JSContext* ctx, SandboxImpl* sb, const network::Snapshot& snap) {
++  auto* data = new ResponseData();
++  data->bytes.assign(snap.body.begin(), snap.body.end());
++  data->headers = snap.headers;
++  data->status = snap.status;
++  data->status_text = reason_phrase(snap.status);
++  JSValue obj = JS_NewObjectClass(ctx, sb->response_class_id);
++  JS_SetOpaque(obj, data);
++  JS_SetPropertyStr(ctx, obj, "ok",
++                    JS_NewBool(ctx, snap.status >= 200 && snap.status < 300));
++  JS_SetPropertyStr(ctx, obj, "status", JS_NewInt32(ctx, snap.status));
++  JS_SetPropertyStr(ctx, obj, "statusText",
++                    JS_NewString(ctx, data->status_text.c_str()));
++  JSValue headers = JS_NewObject(ctx);
++  for (const auto& [name, value] : data->headers)
++    JS_SetPropertyStr(ctx, headers, name.c_str(),
++                      JS_NewStringLen(ctx, value.data(), value.size()));
++  JS_SetPropertyStr(ctx, headers, "get", JS_NewCFunction(ctx, headers_get, "get", 1));
++  JS_SetPropertyStr(ctx, obj, "headers", headers);
++  return obj;
++}
++
++// Reads a JS string without throwing. False when not a string or over limit.
++bool read_string(JSContext* ctx, JSValueConst value, std::string& out, std::size_t limit) {
++  if (!JS_IsString(value)) return false;
++  std::size_t size = 0;
++  const char* text = JS_ToCStringLen(ctx, &size, value);
++  if (!text) return false;
++  const bool ok = size <= limit;
++  if (ok) out.assign(text, size);
++  JS_FreeCString(ctx, text);
++  return ok;
++}
++
++std::string lowercased(std::string text) {
++  for (char& c : text)
++    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
++  return text;
++}
++
++// Splits an https URL into its hostname (lowercase) and port (443 default).
++// False when the URL is malformed for our purposes (http, userinfo, IPv6
++// literals, bad port, control characters).
++bool split_https_url(const std::string& url, std::string& host, std::string& error) {
++  if (!url.starts_with("https://")) { error = "only https URLs are allowed"; return false; }
++  if (url.size() > 8192) { error = "URL exceeds 8192 bytes"; return false; }
++  for (const unsigned char c : url)
++    if (c < 0x20 || c == 0x7f || c == ' ' || c == '\\') {
++      error = "URL contains a forbidden character";
++      return false;
++    }
++  const std::size_t authority_begin = 8;
++  std::size_t authority_end = url.find_first_of("/?#", authority_begin);
++  if (authority_end == std::string::npos) authority_end = url.size();
++  const std::string authority = url.substr(authority_begin, authority_end - authority_begin);
++  if (authority.empty() || authority.find('@') != std::string::npos ||
++      authority.find('[') != std::string::npos) {
++    error = "URL authority is not supported";
++    return false;
++  }
++  std::string port;
++  const std::size_t colon = authority.find(':');
++  if (colon != std::string::npos) {
++    host = authority.substr(0, colon);
++    port = authority.substr(colon + 1);
++    if (port.empty() || port.size() > 5) { error = "URL port is not supported"; return false; }
++    for (const char c : port)
++      if (c < '0' || c > '9') { error = "URL port is not supported"; return false; }
++    if (port != "443") { error = "only the default https port (443) is allowed"; return false; }
++  } else {
++    host = authority;
++  }
++  if (host.empty()) { error = "URL has no host"; return false; }
++  for (const char c : host)
++    if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
++        !(c >= '0' && c <= '9') && c != '.' && c != '-') {
++      error = "URL host contains a forbidden character";
++      return false;
++    }
++  host = lowercased(host);
++  return true;
++}
++
++bool host_allowed(SandboxImpl* sb, const std::string& host) {
++  for (const std::string& entry : sb->config.allowed_hosts) {
++    if (entry == "*") return true;
++    if (entry.starts_with("*.")) {
++      const std::string suffix = entry.substr(1);  // ".example.com"
++      if (host.size() > suffix.size() &&
++          host.compare(host.size() - suffix.size(), suffix.size(), suffix) == 0)
++        return true;
++    } else if (lowercased(entry) == host) {
++      return true;
++    }
++  }
++  return false;
++}
++
++JSValue sandbox_fetch(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
++  auto* sb = sandbox_from_ctx(ctx);
++  if (!sb || !charge_host_call(ctx, sb, "fetch")) return JS_EXCEPTION;
++  JSValue fns[2];
++  JSValue promise = JS_NewPromiseCapability(ctx, fns);
++  if (JS_IsException(promise)) return JS_EXCEPTION;
++  auto reject_with = [&](const std::string& message) {
++    JSValue err = JS_NewError(ctx);
++    JS_SetPropertyStr(ctx, err, "message",
++                      JS_NewStringLen(ctx, message.data(), message.size()));
++    JSValue result = JS_Call(ctx, fns[1], JS_UNDEFINED, 1, &err);
++    JS_FreeValue(ctx, result);
++    JS_FreeValue(ctx, err);
++    JS_FreeValue(ctx, fns[0]);
++    JS_FreeValue(ctx, fns[1]);
++    return promise;
++  };
++  std::string url;
++  if (argc < 1 || !read_string(ctx, argv[0], url, 8192))
++    return reject_with("fetch: expected a URL string (at most 8192 bytes)");
++  std::string host, url_error;
++  if (!split_https_url(url, host, url_error))
++    return reject_with("fetch: " + url_error);
++  if (!host_allowed(sb, host))
++    return reject_with("fetch to " + host +
++                       " is not allowed by this plugin's network permission");
++  network::Request request;
++  request.url = url;
++  request.sandbox_owned = true;
++  // v1 never follows redirects automatically: a 3xx Response is handed to
++  // the plugin, which decides. Auto-follow would fetch a host the manifest
++  // never approved, with the plugin's custom headers attached.
++  request.follow_redirects = false;
++  if (argc >= 2 && !JS_IsUndefined(argv[1])) {
++    if (!JS_IsObject(argv[1]))
++      return reject_with("fetch: options must be an object");
++    JSValueConst options = argv[1];
++    Value method{ctx, JS_GetPropertyStr(ctx, options, "method")};
++    if (!JS_IsUndefined(method.value)) {
++      if (!read_string(ctx, method.value, request.method, 16))
++        return reject_with("fetch: invalid method");
++      if (request.method != "GET" && request.method != "HEAD" &&
++          request.method != "POST" && request.method != "PUT" &&
++          request.method != "PATCH" && request.method != "DELETE")
++        return reject_with("fetch: unsupported HTTP method");
++    }
++    Value body{ctx, JS_GetPropertyStr(ctx, options, "body")};
++    if (!JS_IsUndefined(body.value)) {
++      if (!read_string(ctx, body.value, request.body, 1024 * 1024))
++        return reject_with("fetch: body must be a string of at most 1 MiB");
++    }
++    Value max_bytes{ctx, JS_GetPropertyStr(ctx, options, "maxBytes")};
++    if (!JS_IsUndefined(max_bytes.value)) {
++      double number = 0;
++      if (!JS_IsNumber(max_bytes.value) || JS_ToFloat64(ctx, &number, max_bytes.value) ||
++          number < 1 || number > 4 * 1024 * 1024 || number != std::floor(number))
++        return reject_with("fetch: maxBytes must be 1..4194304");
++      request.max_bytes = static_cast<std::uint64_t>(number);
++    }
++    Value headers{ctx, JS_GetPropertyStr(ctx, options, "headers")};
++    if (!JS_IsUndefined(headers.value)) {
++      if (!JS_IsObject(headers.value))
++        return reject_with("fetch: headers must be an object");
++      JSPropertyEnum* names = nullptr;
++      std::uint32_t count = 0;
++      if (JS_GetOwnPropertyNames(ctx, &names, &count, headers.value,
++                                 JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) != 0)
++        return reject_with("fetch: cannot read headers");
++      bool valid = count <= 32;
++      for (std::uint32_t i = 0; i < count; ++i) {
++        Value key{ctx, JS_AtomToString(ctx, names[i].atom)};
++        Value item{ctx, JS_GetProperty(ctx, headers.value, names[i].atom)};
++        std::string name, value;
++        bool entry = read_string(ctx, key.value, name, 128) &&
++                     read_string(ctx, item.value, value, 2048);
++        for (const char c : name)
++          if (!(std::isalnum(static_cast<unsigned char>(c)) ||
++                std::strchr("!#$%&'*+-.^_`|~", c)))
++            entry = false;
++        const std::string lower = lowercased(name);
++        if (lower == "range" || lower == "if-range" || lower == "accept-encoding" ||
++            lower == "content-length" || lower == "connection" || lower == "host")
++          entry = false;
++        valid = valid && entry;
++        if (entry) request.headers.push_back(name + ": " + value);
++        JS_FreeAtom(ctx, names[i].atom);
++      }
++      js_free(ctx, names);
++      if (!valid) return reject_with("fetch: invalid headers");
++    }
++  }
++  std::string enqueue_error;
++  const std::uint32_t id = network::enqueue(std::move(request), enqueue_error);
++  if (!id) return reject_with("fetch: " + enqueue_error);
++  sb->fetches.push_back(PendingFetch{id, fns[0], fns[1], now_ms()});
++  return promise;
++}
++
++void install_fetch(SandboxImpl* sb) {
++  JSContext* ctx = sb->ctx;
++  Value global{ctx, JS_GetGlobalObject(ctx)};
++  JS_SetPropertyStr(ctx, global.value, "fetch",
++                    JS_NewCFunction(ctx, sandbox_fetch, "fetch", 2));
++}
++
++// ---------------------------------------------------------------------------
++// ES module loader: relative paths only, inside the plugin directory, .js
++// only. Mirrors the quickjs-libc loader shape (COMPILE_ONLY eval, then
++// JS_VALUE_GET_PTR to recover the module def).
++//
++// Resolution rides on QuickJS's default module normalizer (no custom
++// normalizer is installed): the loader receives the specifier already
++// resolved against the importing module's name. Entry and loaded module
++// names are always "./<path inside the plugin>", so a relative import
++// arrives as "./..." or "../...", while a bare specifier ("lodash") passes
++// through unchanged and is rejected below. That distinction is exactly
++// why every module filename is given with its "./" prefix.
++//
++// The loader's JS_Eval filename is the normalized plugin-relative name
++// ("./lib.js"), so nested imports resolve against this module's directory
++// through the same default normalizer. Containment is enforced by
++// lexical_normalize: any ".." that would climb out of the plugin
++// directory makes it return "".
++// ---------------------------------------------------------------------------
++JSModuleDef* sandbox_module_loader(JSContext* ctx, const char* module_name, void* opaque) {
++  auto* state = static_cast<LoaderState*>(opaque);
++  if (std::strncmp(module_name, "./", 2) != 0 &&
++      std::strncmp(module_name, "../", 3) != 0) {
++    JS_ThrowReferenceError(
++        ctx, "plugin module loader: only relative imports are allowed: '%s'",
++        module_name);
++    return nullptr;
++  }
++  // Strip the leading "./" (a leading "../" is kept so escapes stay
++  // visible to the containment check below).
++  std::string rel = module_name;
++  if (rel.starts_with("./")) rel.erase(0, 2);
++  const std::string joined = lexical_normalize(state->plugin_dir + "/" + rel);
++  if (joined.empty() || !is_within(state->plugin_dir, joined)) {
++    JS_ThrowReferenceError(
++        ctx, "plugin module loader: import escapes the plugin directory: '%s'",
++        module_name);
++    return nullptr;
++  }
++  if (!has_suffix(joined, ".js")) {
++    JS_ThrowTypeError(ctx,
++                      "plugin module loader: only .js modules are supported "
++                      "(the PS5 sandbox has no TypeScript compiler): '%s'",
++                      module_name);
++    return nullptr;
++  }
++  std::string source, error;
++  if (!read_file(joined, kMaxModuleBytes, source, error)) {
++    JS_ThrowReferenceError(ctx, "plugin module loader: %s", error.c_str());
++    return nullptr;
++  }
++  JSValue value = JS_Eval(ctx, source.data(), source.size(), module_name,
++                          JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
++  if (JS_IsException(value)) return nullptr;
++  if (JS_VALUE_GET_TAG(value) != JS_TAG_MODULE) {
++    JS_FreeValue(ctx, value);
++    JS_ThrowInternalError(ctx,
++                          "plugin module loader: compiled module has an unexpected shape");
++    return nullptr;
++  }
++  auto* def = static_cast<JSModuleDef*>(JS_VALUE_GET_PTR(value));
++  JS_FreeValue(ctx, value);  // the module is already referenced by the runtime
++  return def;
++}
++
++// Collects exported names from a module namespace object, intersected with
++// the known exports. When functions_only is set, only function values are
++// kept (runtime path, after evaluation); the compile-only path collects
++// names only, because bindings are not initialized yet.
++bool collect_export_names(JSContext* ctx, JSValue namespace_obj,
++                          std::vector<std::string>& out, bool functions_only) {
++  JSPropertyEnum* names = nullptr;
++  std::uint32_t count = 0;
++  if (JS_GetOwnPropertyNames(ctx, &names, &count, namespace_obj,
++                             JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) != 0)
++    return false;
++  for (std::uint32_t i = 0; i < count; ++i) {
++    Value name_value{ctx, JS_AtomToString(ctx, names[i].atom)};
++    const char* name_text = JS_ToCString(ctx, name_value.value);
++    if (name_text) {
++      const std::string name(name_text);
++      JS_FreeCString(ctx, name_text);
++      if (is_known_export(name)) {
++        bool include = true;
++        if (functions_only) {
++          Value value{ctx, JS_GetProperty(ctx, namespace_obj, names[i].atom)};
++          include = JS_IsFunction(ctx, value.value);
++        }
++        if (include) out.push_back(name);
++      }
++    }
++    JS_FreeAtom(ctx, names[i].atom);
++  }
++  js_free(ctx, names);
++  return true;
++}
++
++bool validate_main_file(const Config& config, std::string& error) {
++  if (config.main_file.empty() || config.main_file[0] == '/' ||
++      config.main_file.find("..") != std::string::npos) {
++    error = "main file must be a relative path inside the plugin directory";
++    return false;
++  }
++  if (!has_suffix(config.main_file, ".js")) {
++    error = "only .js entry files are supported (the PS5 sandbox has no "
++            "TypeScript compiler)";
++    return false;
++  }
++  return true;
++}
++
++// The loader resolves imports with lexical_normalize, which needs an
++// absolute containment root. Accept a relative plugin_dir from the caller
++// (the harness passes one) and canonicalize it here.
++//
++// No std::filesystem: its implementation pulls in locale code the payload
++// SDK libc does not provide (_l/newlocale/utimensat/catopen), which broke
++// the PS5 link. getcwd + the file's own lexical_normalize (pure string
++// work, same as the framework's PATH_MAX/getcwd idiom) is enough: the
++// containment check only needs a normalized absolute prefix, not a
++// symlink-resolved path.
++std::string absolute_plugin_dir(const std::string& plugin_dir) {
++  if (plugin_dir.empty()) return plugin_dir;
++  std::string joined;
++  if (plugin_dir[0] == '/') {
++    joined = plugin_dir;
++  } else {
++    char cwd[PATH_MAX];
++    if (!getcwd(cwd, sizeof cwd)) return plugin_dir;
++    joined = std::string(cwd) + "/" + plugin_dir;
++  }
++  const std::string normalized = lexical_normalize(joined);
++  return normalized.empty() ? plugin_dir : normalized;
++}
++
++
++// ---------------------------------------------------------------------------
++// Static export scan (install check only; no plugin code is executed)
++// ---------------------------------------------------------------------------
++// Export names cannot be read from a compile-only module: JS_GetModuleNamespace
++// segfaults on one in quickjs-ng 0.15.0 (js_build_module_ns reads
++// func_obj->u.func.var_refs, which only exist after the module is evaluated),
++// and evaluating the module at install time would run untrusted top-level
++// code. So the install check validates syntax and the import graph with a
++// COMPILE_ONLY evaluation (the loader throws on bad imports), and collects
++// export names by scanning the source instead. The scan is conservative in
++// the direction of inclusion: a name it reports but that is not callable is
++// caught at start time, when finalize_start re-reads the real namespace and
++// replaces the export list with the truth.
++struct JsToken {
++  enum class Kind { kIdent, kString, kNumber, kPunct } kind;
++  std::string text;  // identifier, decoded string content, or punctuation
++};
++
++bool is_ident_start(char c) {
++  return std::isalpha(static_cast<unsigned char>(c)) || c == '_' || c == '$';
++}
++bool is_ident_char(char c) {
++  return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$';
++}
++
++// Decodes a '...' or "..." literal starting at src[i]. Returns the index
++// just past the closing quote and fills `out` with the decoded content.
++std::size_t lex_string(const std::string& src, std::size_t i, std::string& out) {
++  const char quote = src[i];
++  ++i;
++  out.clear();
++  while (i < src.size()) {
++    const char c = src[i];
++    if (c == quote) return i + 1;
++    if (c == '\\' && i + 1 < src.size()) {
++      const char e = src[i + 1];
++      switch (e) {
++        case 'n': out += '\n'; break;
++        case 'r': out += '\r'; break;
++        case 't': out += '\t'; break;
++        case 'b': out += '\b'; break;
++        case 'f': out += '\f'; break;
++        case 'v': out += '\v'; break;
++        case '0': out += '\0'; break;
++        default: out += e; break;
++      }
++      i += 2;
++      continue;
++    }
++    out += c;
++    ++i;
++  }
++  return src.size();  // unterminated: consume to end
++}
++
++// Skips a regex literal starting at src[i] == '/'. Returns the index just
++// past the flags.
++std::size_t skip_regex(const std::string& src, std::size_t i) {
++  ++i;
++  bool in_class = false;
++  while (i < src.size()) {
++    const char c = src[i];
++    if (c == '\\') { i += 2; continue; }
++    if (c == '[') in_class = true;
++    if (c == ']') in_class = false;
++    if (c == '/' && !in_class) {
++      ++i;
++      while (i < src.size() && std::isalpha(static_cast<unsigned char>(src[i]))) ++i;
++      return i;
++    }
++    if (c == '\n') return i;
++    ++i;
++  }
++  return src.size();
++}
++
++std::size_t skip_template(const std::string& src, std::size_t i);
++std::size_t skip_template_expr(const std::string& src, std::size_t i) {
++  int depth = 1;
++  char prev = '{';
++  while (i < src.size() && depth > 0) {
++    const char c = src[i];
++    if (c == '\'' || c == '"') {
++      std::string ignored;
++      i = lex_string(src, i, ignored);
++      prev = 'x';
++      continue;
++    }
++    if (c == '`') {
++      i = skip_template(src, i);
++      prev = 'x';
++      continue;
++    }
++    if (c == '/' && i + 1 < src.size() && src[i + 1] == '/') {
++      const std::size_t nl = src.find('\n', i);
++      i = nl == std::string::npos ? src.size() : nl;
++      continue;
++    }
++    if (c == '/' && i + 1 < src.size() && src[i + 1] == '*') {
++      const std::size_t end = src.find("*/", i + 2);
++      i = end == std::string::npos ? src.size() : end + 2;
++      continue;
++    }
++    if (c == '/' &&
++        (prev == '(' || prev == ',' || prev == '=' || prev == ':' ||
++         prev == '[' || prev == '!' || prev == '&' || prev == '|' ||
++         prev == '?' || prev == '{' || prev == ';')) {
++      i = skip_regex(src, i);
++      prev = 'x';
++      continue;
++    }
++    if (c == '{') ++depth;
++    if (c == '}') --depth;
++    if (!std::isspace(static_cast<unsigned char>(c))) prev = c;
++    ++i;
++  }
++  return i;
++}
++
++std::size_t skip_template(const std::string& src, std::size_t i) {
++  ++i;  // opening backtick
++  while (i < src.size()) {
++    const char c = src[i];
++    if (c == '\\') { i += 2; continue; }
++    if (c == '`') return i + 1;
++    if (c == '$' && i + 1 < src.size() && src[i + 1] == '{') {
++      i = skip_template_expr(src, i + 2);
++      continue;
++    }
++    ++i;
++  }
++  return src.size();
++}
++
++std::vector<JsToken> lex_js(const std::string& src) {
++  std::vector<JsToken> tokens;
++  std::size_t i = 0;
++  // A '/' starts a regex when the previous significant token cannot end an
++  // expression (anything but an identifier, number, string, ')', ']' or '}').
++  bool prev_operand = false;
++  while (i < src.size()) {
++    const char c = src[i];
++    if (std::isspace(static_cast<unsigned char>(c))) { ++i; continue; }
++    if (c == '/' && i + 1 < src.size() && src[i + 1] == '/') {
++      const std::size_t nl = src.find('\n', i);
++      i = nl == std::string::npos ? src.size() : nl;
++      continue;
++    }
++    if (c == '/' && i + 1 < src.size() && src[i + 1] == '*') {
++      const std::size_t end = src.find("*/", i + 2);
++      i = end == std::string::npos ? src.size() : end + 2;
++      continue;
++    }
++    if (c == '\'' || c == '"') {
++      std::string text;
++      i = lex_string(src, i, text);
++      tokens.push_back({JsToken::Kind::kString, text});
++      prev_operand = true;
++      continue;
++    }
++    if (c == '`') {
++      i = skip_template(src, i);
++      prev_operand = true;
++      continue;
++    }
++    if (c == '/' && !prev_operand) {
++      i = skip_regex(src, i);
++      prev_operand = true;
++      continue;
++    }
++    if (is_ident_start(c)) {
++      std::size_t j = i + 1;
++      while (j < src.size() && is_ident_char(src[j])) ++j;
++      tokens.push_back({JsToken::Kind::kIdent, src.substr(i, j - i)});
++      i = j;
++      prev_operand = true;
++      continue;
++    }
++    if (std::isdigit(static_cast<unsigned char>(c)) ||
++        (c == '.' && i + 1 < src.size() &&
++         std::isdigit(static_cast<unsigned char>(src[i + 1])))) {
++      std::size_t j = i;
++      while (j < src.size() &&
++             (std::isalnum(static_cast<unsigned char>(src[j])) || src[j] == '.' ||
++              src[j] == '_' || src[j] == '$'))
++        ++j;
++      tokens.push_back({JsToken::Kind::kNumber, src.substr(i, j - i)});
++      i = j;
++      prev_operand = true;
++      continue;
++    }
++    tokens.push_back({JsToken::Kind::kPunct, std::string(1, c)});
++    prev_operand = (c == ')' || c == ']' || c == '}');
++    ++i;
++  }
++  return tokens;
++}
++
++bool token_is(const std::vector<JsToken>& tokens, std::size_t i, const char* text) {
++  return i < tokens.size() && tokens[i].kind == JsToken::Kind::kIdent &&
++         tokens[i].text == text;
++}
++bool token_is_punct(const std::vector<JsToken>& tokens, std::size_t i, const char* text) {
++  return i < tokens.size() && tokens[i].kind == JsToken::Kind::kPunct &&
++         tokens[i].text == text;
++}
++
++// Directory part of a plugin-relative path ("sub/mod.js" -> "sub", "index.js" -> "").
++std::string rel_dir(const std::string& rel_path) {
++  const std::size_t slash = rel_path.find_last_of('/');
++  return slash == std::string::npos ? std::string() : rel_path.substr(0, slash);
++}
++
++// Resolves a relative import specifier against the importing file's
++// plugin-relative path. Returns "" for non-relative specifiers and for paths
++// that would escape the plugin directory.
++std::string resolve_relative_spec(const std::string& base_rel, const std::string& spec) {
++  if (spec.size() < 2 ||
++      (spec.compare(0, 2, "./") != 0 && spec.compare(0, 3, "../") != 0))
++    return "";
++  std::vector<std::string> parts;
++  const std::string dir = rel_dir(base_rel);
++  std::size_t pos = 0;
++  while (pos <= dir.size()) {
++    const std::size_t slash = dir.find('/', pos);
++    const std::string part = dir.substr(pos, slash == std::string::npos
++                                               ? std::string::npos
++                                               : slash - pos);
++    if (!part.empty()) parts.push_back(part);
++    if (slash == std::string::npos) break;
++    pos = slash + 1;
++  }
++  pos = 0;
++  while (pos <= spec.size()) {
++    const std::size_t slash = spec.find('/', pos);
++    const std::string part = spec.substr(pos, slash == std::string::npos
++                                                ? std::string::npos
++                                                : slash - pos);
++    if (part.empty() || part == ".") {
++      // skip
++    } else if (part == "..") {
++      if (parts.empty()) return "";  // escapes the plugin directory
++      parts.pop_back();
++    } else {
++      parts.push_back(part);
++    }
++    if (slash == std::string::npos) break;
++    pos = slash + 1;
++  }
++  std::string out;
++  for (const std::string& part : parts) {
++    if (!out.empty()) out += "/";
++    out += part;
++  }
++  return out;
++}
++
++void scan_module_exports(const std::string& plugin_dir, const std::string& rel_path,
++                         const std::string& source, std::set<std::string>& out,
++                         std::set<std::string>& visited);
++
++void scan_file_exports(const std::string& plugin_dir, const std::string& rel_path,
++                       std::set<std::string>& out, std::set<std::string>& visited) {
++  if (rel_path.empty() || !has_suffix(rel_path, ".js")) return;
++  if (visited.count(rel_path)) return;
++  std::string source, error;
++  if (!read_file(plugin_dir + "/" + rel_path, kMaxModuleBytes, source, error)) return;
++  scan_module_exports(plugin_dir, rel_path, source, out, visited);
++}
++
++// Collects identifiers bound by a destructuring pattern starting at tokens[k]
++// ('{' or '['). Property keys (ident followed by ':') are not bindings.
++// Returns the index just past the matching closing bracket.
++std::size_t collect_pattern_names(const std::vector<JsToken>& tokens, std::size_t k,
++                                  std::set<std::string>& out) {
++  const std::string open = tokens[k].text;
++  const std::string close = open == "{" ? "}" : "]";
++  int depth = 0;
++  for (; k < tokens.size(); ++k) {
++    const JsToken& t = tokens[k];
++    if (t.kind == JsToken::Kind::kPunct) {
++      if (t.text == open) ++depth;
++      if (t.text == close) {
++        if (--depth == 0) return k + 1;
++      }
++      continue;
++    }
++    if (t.kind == JsToken::Kind::kIdent && depth >= 1) {
++      // A property key in an object pattern is followed by ':'; a binding is not.
++      if (open == "{" && token_is_punct(tokens, k + 1, ":")) continue;
++      out.insert(t.text);
++    }
++  }
++  return k;
++}
++
++// Parses a `const`/`let`/`var` binding list starting at tokens[k]. Returns the
++// index just past the terminating ';'.
++std::size_t parse_binding_list(const std::vector<JsToken>& tokens, std::size_t k,
++                               std::set<std::string>& out) {
++  int rel = 0;
++  bool expect_name = true;
++  while (k < tokens.size()) {
++    const JsToken& t = tokens[k];
++    if (t.kind == JsToken::Kind::kPunct) {
++      if (t.text == "(" || t.text == "[" || t.text == "{") {
++        if (rel == 0 && expect_name && (t.text == "{" || t.text == "[")) {
++          k = collect_pattern_names(tokens, k, out);
++          expect_name = false;
++          continue;
++        }
++        ++rel;
++        ++k;
++        continue;
++      }
++      if (t.text == ")" || t.text == "]" || t.text == "}") {
++        if (rel > 0) --rel;
++        ++k;
++        continue;
++      }
++      if (t.text == ";" && rel == 0) return k + 1;
++      if (t.text == "," && rel == 0) {
++        expect_name = true;
++        ++k;
++        continue;
++      }
++      ++k;
++      continue;
++    }
++    if (t.kind == JsToken::Kind::kIdent && rel == 0 && expect_name) {
++      out.insert(t.text);
++      expect_name = false;
++    }
++    ++k;
++  }
++  return k;
++}
++
++// Parses an `export { a, b as c, ... }` list starting at tokens[k] (just past
++// '{'). Follows a trailing `from "spec"` into the target module. Returns the
++// index just past the list (and the `from` specifier, if any).
++std::size_t parse_export_list(const std::vector<JsToken>& tokens, std::size_t k,
++                              const std::string& plugin_dir,
++                              const std::string& rel_path,
++                              std::set<std::string>& out,
++                              std::set<std::string>& visited) {
++  while (k < tokens.size()) {
++    const JsToken& t = tokens[k];
++    if (t.kind == JsToken::Kind::kPunct && t.text == "}") {
++      ++k;
++      if (token_is(tokens, k, "from") && k + 1 < tokens.size() &&
++          tokens[k + 1].kind == JsToken::Kind::kString) {
++        const std::string target =
++            resolve_relative_spec(rel_path, tokens[k + 1].text);
++        scan_file_exports(plugin_dir, target, out, visited);
++        return k + 2;
++      }
++      return k;
++    }
++    if (t.kind == JsToken::Kind::kPunct && t.text == ",") { ++k; continue; }
++    if (t.kind == JsToken::Kind::kIdent) {
++      // `a as b` exports b; plain `a` exports a.
++      if (token_is(tokens, k + 1, "as") && k + 2 < tokens.size() &&
++          tokens[k + 2].kind == JsToken::Kind::kIdent) {
++        out.insert(tokens[k + 2].text);
++        k += 3;
++        continue;
++      }
++      out.insert(t.text);
++    }
++    ++k;
++  }
++  return k;
++}
++
++// Parses an `export * ...` clause starting at tokens[k] (just past '*').
++// `export * from "spec"` re-exports the target's names; `export * as ns from`
++// only exports the namespace binding itself.
++std::size_t parse_star_export(const std::vector<JsToken>& tokens, std::size_t k,
++                              const std::string& plugin_dir,
++                              const std::string& rel_path,
++                              std::set<std::string>& out,
++                              std::set<std::string>& visited) {
++  if (token_is(tokens, k, "as") && k + 1 < tokens.size() &&
++      tokens[k + 1].kind == JsToken::Kind::kIdent) {
++    out.insert(tokens[k + 1].text);
++    k += 2;
++    // Still consume the `from "spec"` that follows, but do not recurse: only
++    // the namespace binding is exported.
++    if (token_is(tokens, k, "from") && k + 1 < tokens.size()) return k + 2;
++    return k;
++  }
++  if (token_is(tokens, k, "from") && k + 1 < tokens.size() &&
++      tokens[k + 1].kind == JsToken::Kind::kString) {
++    const std::string target = resolve_relative_spec(rel_path, tokens[k + 1].text);
++    scan_file_exports(plugin_dir, target, out, visited);
++    return k + 2;
++  }
++  return k;
++}
++
++void scan_module_exports(const std::string& plugin_dir, const std::string& rel_path,
++                         const std::string& source, std::set<std::string>& out,
++                         std::set<std::string>& visited) {
++  if (!visited.insert(rel_path).second) return;
++  const std::vector<JsToken> tokens = lex_js(source);
++  std::size_t i = 0;
++  int depth = 0;
++  while (i < tokens.size()) {
++    const JsToken& t = tokens[i];
++    if (t.kind == JsToken::Kind::kPunct) {
++      if (t.text == "{") ++depth;
++      if (t.text == "}") depth = std::max(0, depth - 1);
++      ++i;
++      continue;
++    }
++    if (t.kind != JsToken::Kind::kIdent || t.text != "export" || depth != 0) {
++      ++i;
++      continue;
++    }
++    if (i + 1 >= tokens.size()) break;
++    const JsToken& next = tokens[i + 1];
++    if (next.kind == JsToken::Kind::kIdent && next.text == "default") {
++      i += 2;
++      continue;
++    }
++    if (next.kind == JsToken::Kind::kIdent &&
++        (next.text == "function" || next.text == "class")) {
++      std::size_t k = i + 2;
++      if (token_is_punct(tokens, k, "*")) ++k;
++      if (k < tokens.size() && tokens[k].kind == JsToken::Kind::kIdent)
++        out.insert(tokens[k].text);
++      i = k + 1;
++      continue;
++    }
++    if (next.kind == JsToken::Kind::kIdent && next.text == "async") {
++      std::size_t k = i + 2;
++      if (token_is(tokens, k, "function")) {
++        ++k;
++        if (token_is_punct(tokens, k, "*")) ++k;
++        if (k < tokens.size() && tokens[k].kind == JsToken::Kind::kIdent)
++          out.insert(tokens[k].text);
++        i = k + 1;
++        continue;
++      }
++      i += 2;
++      continue;
++    }
++    if (next.kind == JsToken::Kind::kIdent &&
++        (next.text == "const" || next.text == "let" || next.text == "var")) {
++      i = parse_binding_list(tokens, i + 2, out);
++      continue;
++    }
++    if (next.kind == JsToken::Kind::kPunct && next.text == "{") {
++      i = parse_export_list(tokens, i + 2, plugin_dir, rel_path, out, visited);
++      continue;
++    }
++    if (next.kind == JsToken::Kind::kPunct && next.text == "*") {
++      i = parse_star_export(tokens, i + 2, plugin_dir, rel_path, out, visited);
++      continue;
++    }
++    ++i;
++  }
++}
++
++bool collect_static_exports(const Config& config, std::vector<std::string>& exports_out,
++                            std::string& error) {
++  std::set<std::string> names, visited;
++  std::string source;
++  if (!read_file(config.plugin_dir + "/" + config.main_file, kMaxModuleBytes, source,
++                 error))
++    return false;
++  scan_module_exports(config.plugin_dir, config.main_file, source, names, visited);
++  for (const std::string& name : names)
++    if (is_known_export(name)) exports_out.push_back(name);
++  std::sort(exports_out.begin(), exports_out.end());
++  return true;
++}
++
++bool compile_check_impl(const Config& config_in, std::vector<std::string>& exports_out,
++                        std::string& error) {
++  Config config = config_in;
++  config.plugin_dir = absolute_plugin_dir(config.plugin_dir);
++  if (!validate_main_file(config, error)) return false;
++  const std::string entry_path = config.plugin_dir + "/" + config.main_file;
++  std::string source;
++  if (!read_file(entry_path, kMaxModuleBytes, source, error)) return false;
++  // Step 1: a COMPILE_ONLY evaluation validates syntax and the whole import
++  // graph (the loader throws on bad imports, escapes, and missing files)
++  // without executing any plugin code.
++  JSRuntime* rt = JS_NewRuntime2(js_heap_functions(), nullptr);
++  if (!rt) { error = "cannot create a QuickJS runtime"; return false; }
++  JSContext* ctx = JS_NewContextRaw(rt);
++  if (!ctx) {
++    JS_FreeRuntime(rt);
++    error = "cannot create a QuickJS context";
++    return false;
++  }
++  // Same intrinsic rule as create_context: JS_AddIntrinsicBaseObjects already
++  // installs BigInt (a second JS_AddIntrinsicBigInt call leaks the first
++  // BigInt prototype), and JS_AddIntrinsicEval is required for C++ JS_Eval
++  // to work at all (it installs the context's eval hook).
++  JS_AddIntrinsicBaseObjects(ctx);
++  JS_AddIntrinsicRegExp(ctx);
++  JS_AddIntrinsicJSON(ctx);
++  JS_AddIntrinsicMapSet(ctx);
++  JS_AddIntrinsicPromise(ctx);
++  JS_AddIntrinsicTypedArrays(ctx);
++  JS_AddIntrinsicEval(ctx);
++  LoaderState loader;
++  loader.plugin_dir = config.plugin_dir;
++  JS_SetModuleLoaderFunc(rt, nullptr, sandbox_module_loader, &loader);
++  // "./" prefix: keeps the default normalizer's "./..." shape for imports.
++  const std::string entry_name = "./" + config.main_file;
++  JSValue value = JS_Eval(ctx, source.data(), source.size(), entry_name.c_str(),
++                          JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
++  bool ok = false;
++  if (JS_IsException(value)) {
++    error = "cannot compile " + config.main_file + ": " + take_exception_message(ctx);
++  } else if (JS_VALUE_GET_TAG(value) != JS_TAG_MODULE) {
++    error = "cannot compile " + config.main_file + ": unexpected module shape";
++  } else {
++    ok = true;
++  }
++  JS_FreeValue(ctx, value);
++  JS_FreeContext(ctx);
++  JS_FreeRuntime(rt);
++  if (!ok) return false;
++  // Step 2: static export scan (see the note above it). The runtime
++  // namespace check in finalize_start is authoritative afterwards.
++  return collect_static_exports(config, exports_out, error);
++}
++
++// ---------------------------------------------------------------------------
++// Runtime lifecycle: build, discard, lazy rebuild
++// ---------------------------------------------------------------------------
++void free_runtime_values(SandboxImpl* sb) {
++  if (!sb->ctx) return;
++  JSContext* ctx = sb->ctx;
++  auto free_value = [&](JSValue& value) {
++    if (!JS_IsUndefined(value)) JS_FreeValue(ctx, value);
++    value = JS_UNDEFINED;
++  };
++  free_value(sb->namespace_obj);
++  free_value(sb->start_promise);
++  free_value(sb->invoke_helper);
++  free_value(sb->ok_fn);
++  free_value(sb->bad_fn);
++  free_value(sb->text_decoder_ctor);
++  for (Timer& timer : sb->timers) JS_FreeValue(ctx, timer.callback);
++  sb->timers.clear();
++  for (PendingFetch& fetch : sb->fetches) {
++    network::cancel(fetch.task_id);
++    JS_FreeValue(ctx, fetch.resolve);
++    JS_FreeValue(ctx, fetch.reject);
++  }
++  sb->fetches.clear();
++}
++
++// ok/bad callbacks for the call helper. They run on the render thread, from
++// the helper's .then handlers (pumped jobs) or synchronously from its catch.
++void fail_current_call(SandboxImpl* sb, const std::string& code, const std::string& message) {
++  sb->call.state = CallState::kFailed;
++  sb->call.error_code = code;
++  sb->call.error_message = message.empty() ? "the plugin failed" : message;
++  sb->call.active = false;
++  sb->deadline_ms = 0;
++}
++
++JSValue call_ok(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
++  auto* sb = sandbox_from_ctx(ctx);
++  if (!sb || !sb->call.active) return JS_UNDEFINED;  // stale settlement
++  if (argc < 1) {
++    fail_current_call(sb, "", "plugin returned no value");
++    return JS_UNDEFINED;
++  }
++  Value json{ctx, JS_JSONStringify(ctx, argv[0], JS_UNDEFINED, JS_UNDEFINED)};
++  if (JS_IsException(json.value)) {
++    JS_FreeValue(ctx, json.value);
++    fail_current_call(sb, "", "plugin result is not JSON-serializable");
++    return JS_UNDEFINED;
++  }
++  std::size_t size = 0;
++  const char* text = JS_ToCStringLen(ctx, &size, json.value);
++  if (!text) return JS_EXCEPTION;
++  if (size > kMaxResultBytes) {
++    JS_FreeCString(ctx, text);
++    fail_current_call(sb, "", "plugin result exceeds 8 MiB");
++    return JS_UNDEFINED;
++  }
++  sb->call.result_json.assign(text, size);
++  JS_FreeCString(ctx, text);
++  sb->call.state = CallState::kDone;
++  sb->call.active = false;
++  sb->deadline_ms = 0;
++  return JS_UNDEFINED;
++}
++
++JSValue call_bad(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
++  auto* sb = sandbox_from_ctx(ctx);
++  if (!sb || !sb->call.active) return JS_UNDEFINED;  // stale settlement
++  std::string code, message;
++  if (argc >= 1) read_string(ctx, argv[0], code, 256);
++  if (argc >= 2) read_string(ctx, argv[1], message, 8192);
++  if (sb->interrupt_fired) {
++    // The interrupt handler fired while this call ran: a timeout, whatever
++    // the error object says.
++    sb->discard_pending = true;
++    sb->discard_reason = "call timed out";
++    fail_current_call(sb, "timeout", "plugin call timed out");
++    return JS_UNDEFINED;
++  }
++  if (message == "out of memory") {
++    sb->discard_pending = true;
++    sb->discard_reason = "out of memory";
++    fail_current_call(sb, "oom", "plugin ran out of memory");
++    return JS_UNDEFINED;
++  }
++  // Unknown codes (including kugou-lite's non-official `not_found`) are
++  // plain errors: show the message, never crash.
++  fail_current_call(sb, code, message);
++  return JS_UNDEFINED;
++}
++
++void discard_runtime(SandboxImpl* sb, const std::string& reason) {
++  if (!sb->rt) return;
++  log_line("plugin %s: discarding runtime (%s)", sb->config.id.c_str(), reason.c_str());
++  if (sb->call.active) {
++    const std::string code = reason == "call timed out" ? "timeout"
++                             : reason == "out of memory" ? "oom"
++                             : "restarted";
++    fail_current_call(sb, code, "plugin runtime was discarded (" + reason + ")");
++  }
++  sb->call.waiting_for_start = false;
++  free_runtime_values(sb);
++  JS_FreeContext(sb->ctx);
++  JS_FreeRuntime(sb->rt);
++  sb->ctx = nullptr;
++  sb->rt = nullptr;
++  sb->entry_def = nullptr;
++  sb->start_state = StartState::kNotStarted;
++  sb->start_error.clear();
++  sb->deadline_ms = 0;
++  sb->interrupt_fired = false;
++  sb->discard_pending = false;
++  sb->discard_reason.clear();
++  const std::int64_t now = now_ms();
++  sb->rebuild_times_ms.push_back(now);
++  while (!sb->rebuild_times_ms.empty() &&
++         now - sb->rebuild_times_ms.front() > kRebuildWindowMs)
++    sb->rebuild_times_ms.erase(sb->rebuild_times_ms.begin());
++  if (sb->rebuild_times_ms.size() > kMaxRebuilds && !sb->fault_disabled) {
++    sb->fault_disabled = true;
++    log_line("plugin %s: fault-disabled after %zu rebuilds in 5 minutes",
++             sb->config.id.c_str(), sb->rebuild_times_ms.size());
++  }
++}
++
++// Assembles a fresh runtime + context and installs everything (§3 steps
++// 2-7). Does not load the plugin module yet.
++bool build_runtime(SandboxImpl* sb, std::string& error) {
++  if (!create_context(sb, error)) return false;
++  sb->loader_state.plugin_dir = sb->config.plugin_dir;
++  JS_SetModuleLoaderFunc(sb->rt, nullptr, sandbox_module_loader, &sb->loader_state);
++  if (!register_response_class(sb, error)) {
++    discard_runtime(sb, "setup failed");
++    return false;
++  }
++  install_console(sb);
++  install_host(sb);
++  install_timers(sb);
++  install_fetch(sb);
++  if (!install_shims(sb, error)) {
++    discard_runtime(sb, "setup failed");
++    return false;
++  }
++  sb->ok_fn = JS_NewCFunction(sb->ctx, call_ok, "ok", 1);
++  sb->bad_fn = JS_NewCFunction(sb->ctx, call_bad, "bad", 2);
++  return true;
++}
++
++void fail_start(SandboxImpl* sb, const std::string& error) {
++  sb->start_state = StartState::kFailed;
++  sb->start_error = error;
++  log_line("plugin %s: start failed: %s", sb->config.id.c_str(), error.c_str());
++  if (sb->call.waiting_for_start) {
++    fail_current_call(sb, "start failed", error);
++    sb->call.waiting_for_start = false;
++  }
++  discard_runtime(sb, "start failed");
++  // discard_runtime reset start_state to kNotStarted; keep the failure
++  // visible so the next call reports it instead of silently retrying.
++  sb->start_state = StartState::kFailed;
++  sb->start_error = error;
++}
++
++bool finalize_start(SandboxImpl* sb, JSValue namespace_obj) {
++  std::vector<std::string> runtime_exports;
++  if (!collect_export_names(sb->ctx, namespace_obj, runtime_exports, true)) {
++    // Consume the pending exception (e.g. GetOwnPropertyNames throwing on a
++    // non-object) so the context is clean for the discard that follows.
++    const std::string detail = take_exception_message(sb->ctx);
++    JS_FreeValue(sb->ctx, namespace_obj);
++    fail_start(sb, "cannot read module exports" +
++                       (detail.empty() ? "" : ": " + detail));
++    return false;
++  }
++  // The runtime namespace is authoritative: replace the install-time list
++  // (static scan) with what is actually callable here.
++  sb->exports = runtime_exports;
++  sb->namespace_obj = namespace_obj;
++  sb->start_state = StartState::kReady;
++  log_line("plugin %s: started (%zu exports)", sb->config.id.c_str(),
++           runtime_exports.size());
++  // A call queued while starting is invoked by pump_one's kReady block,
++  // which sees waiting_for_start still set.
++  return true;
++}
++
++// Runs the entry module. Returns false only when start failed outright;
++// when the module's top-level await is still pending, start_state is
++// kStarting and the caller waits for the pump to finalize it.
++bool begin_start(SandboxImpl* sb, std::string& error) {
++  if (sb->fault_disabled) {
++    error = "plugin is fault-disabled after repeated failures";
++    return false;
++  }
++  if (!build_runtime(sb, error)) return false;
++  const std::string entry_path = sb->config.plugin_dir + "/" + sb->config.main_file;
++  std::string source;
++  if (!read_file(entry_path, kMaxModuleBytes, source, error)) {
++    discard_runtime(sb, "cannot read entry file");
++    return false;
++  }
++  JSContext* ctx = sb->ctx;
++  const std::string entry_name = "./" + sb->config.main_file;
++  JSValue compiled = JS_Eval(ctx, source.data(), source.size(), entry_name.c_str(),
++                             JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
++  if (JS_IsException(compiled)) {
++    error = "cannot compile " + sb->config.main_file + ": " + take_exception_message(ctx);
++    fail_start(sb, error);
++    return false;
++  }
++  // Keep the def: JS_EvalFunction consumes `compiled`, and the namespace is
++  // fetched from the def once the evaluation promise settles.
++  sb->entry_def = static_cast<JSModuleDef*>(JS_VALUE_GET_PTR(compiled));
++  JSValue evaluated = JS_EvalFunction(ctx, compiled);
++  if (JS_IsException(evaluated)) {
++    error = "cannot evaluate " + sb->config.main_file + ": " + take_exception_message(ctx);
++    fail_start(sb, error);
++    return false;
++  }
++  // Evaluating a module always yields its promise (js_evaluate_module); a
++  // module without top-level await is already fulfilled. The promise
++  // fulfills with undefined, NOT the namespace, so the namespace is fetched
++  // from the entry def below.
++  if (JS_IsPromise(evaluated)) {
++    const JSPromiseStateEnum state = JS_PromiseState(ctx, evaluated);
++    if (state == JS_PROMISE_FULFILLED) {
++      JS_FreeValue(ctx, evaluated);
++      JSValue ns = JS_GetModuleNamespace(ctx, sb->entry_def);
++      if (JS_IsException(ns)) {
++        error = "cannot evaluate " + sb->config.main_file + ": " + take_exception_message(ctx);
++        fail_start(sb, error);
++        return false;
++      }
++      return finalize_start(sb, ns);
++    }
++    if (state == JS_PROMISE_REJECTED) {
++      JSValue rejection = JS_PromiseResult(ctx, evaluated);
++      JS_FreeValue(ctx, evaluated);
++      const std::string message = exception_message(ctx, rejection);
++      JS_FreeValue(ctx, rejection);
++      error = "cannot evaluate " + sb->config.main_file + ": " + message;
++      fail_start(sb, error);
++      return false;
++    }
++    sb->start_promise = evaluated;
++    sb->start_state = StartState::kStarting;
++    sb->start_deadline_ms = now_ms() + static_cast<std::int64_t>(sb->config.call_timeout_ms);
++    return true;
++  }
++  // Not a promise (not expected for modules): fetch the namespace from the def.
++  JSValue ns = JS_GetModuleNamespace(ctx, sb->entry_def);
++  if (JS_IsException(ns)) {
++    error = "cannot evaluate " + sb->config.main_file + ": " + take_exception_message(ctx);
++    fail_start(sb, error);
++    return false;
++  }
++  return finalize_start(sb, ns);
++}
++
++bool invoke_call(SandboxImpl* sb) {
++  JSContext* ctx = sb->ctx;
++  ActiveCall& call = sb->call;
++  Value fn{ctx, JS_GetPropertyStr(ctx, sb->namespace_obj, call.method.c_str())};
++  if (!JS_IsFunction(ctx, fn.value)) {
++    fail_current_call(sb, "unsupported", "plugin does not export " + call.method);
++    return false;
++  }
++  JSValue arg = JS_UNDEFINED;
++  if (!call.params_json.empty()) {
++    arg = JS_ParseJSON(ctx, call.params_json.data(), call.params_json.size(), "<params>");
++    if (JS_IsException(arg)) {
++      fail_current_call(sb, "", "invalid call params: " + take_exception_message(ctx));
++      return false;
++    }
++  }
++  sb->host_calls = 0;
++  sb->interrupt_fired = false;
++  // The wall-clock deadline (pump_one's backstop) and the interrupt deadline
++  // (the handler that cuts off executing JS) are the same instant.
++  call.deadline_ms = now_ms() + static_cast<std::int64_t>(
++      call.sign_in ? sb->config.sign_in_timeout_ms : sb->config.call_timeout_ms);
++  sb->deadline_ms = call.deadline_ms;
++  JSValue args[4] = {fn.value, arg, sb->ok_fn, sb->bad_fn};
++  JSValue result = JS_Call(ctx, sb->invoke_helper, JS_UNDEFINED, 4, args);
++  JS_FreeValue(ctx, arg);
++  if (JS_IsException(result)) {
++    const std::string message = take_exception_message(ctx);
++    if (sb->interrupt_fired) {
++      // The interrupt handler fired while this call ran: a timeout,
++      // whatever the exception says. The "interrupted" exception escapes
++      // the helper because any further JS — including the helper's own
++      // error formatting in its catch block — trips the interrupt again
++      // once the deadline has passed, so it never reaches bad().
++      // Mirror call_bad: mark the runtime for discard, but leave the call
++      // active so the wall-clock backstop in pump_one fails it with code
++      // "timeout" through the normal poll path (a synchronous failure here
++      // would make call_start return 0 instead). Clear the interrupt
++      // deadline so the pending fail job, if one was attached, can still
++      // run; the runtime is discarded either way.
++      sb->discard_pending = true;
++      sb->discard_reason = "call timed out";
++      sb->deadline_ms = 0;
++      JS_FreeValue(ctx, result);
++      return true;
++    }
++    if (message == "out of memory") {
++      // Same mapping as call_bad, for an OOM that escapes the helper.
++      sb->discard_pending = true;
++      sb->discard_reason = "out of memory";
++      fail_current_call(sb, "oom", "plugin ran out of memory");
++      return false;
++    }
++    fail_current_call(sb, "", "call helper failed: " + message);
++    return false;
++  }
++  JS_FreeValue(ctx, result);
++  return true;
++}
++
++// ---------------------------------------------------------------------------
++// Storage flush (frame end, never inside a host call)
++// ---------------------------------------------------------------------------
++bool flush_storage(SandboxImpl* sb) {
++  if (!sb->storage_dirty) return true;
++  std::string json = "{";
++  bool first = true;
++  for (const auto& [key, value] : sb->storage) {
++    if (!first) json += ",";
++    first = false;
++    json += json_escape(key);
++    json += ":";
++    json += value;
++  }
++  json += "}";
++  std::string error;
++  if (!write_file_atomic(sb->config.data_dir + "/storage.json", json, error)) {
++    log_line("plugin %s: cannot persist storage: %s", sb->config.id.c_str(),
++             error.c_str());
++    return false;
++  }
++  sb->storage_dirty = false;
++  return true;
++}
++
++// ---------------------------------------------------------------------------
++// Per-frame pump
++// ---------------------------------------------------------------------------
++void pump_timers(SandboxImpl* sb) {
++  const std::int64_t now = now_ms();
++  std::size_t fired = 0;
++  // Index loop: a callback may add or remove timers, which would invalidate
++  // an iterator.
++  for (std::size_t idx = 0; idx < sb->timers.size() && fired < kMaxTimerCallbacksPerPump;) {
++    if (sb->timers[idx].due_ms > now) { ++idx; continue; }
++    Timer timer = sb->timers[idx];  // shallow copy of the callback value
++    if (timer.repeat) {
++      // Hold our own reference for the duration of the call: the callback
++      // may clearInterval itself, and timer_clear frees the entry's
++      // reference. Without this dup the function object (and its captured
++      // var_refs) is freed mid-execution and the interpreter crashes on the
++      // next captured-variable access.
++      timer.callback = JS_DupValue(sb->ctx, timer.callback);
++      sb->timers[idx].due_ms = now + timer.interval_ms;
++      ++idx;
++    } else {
++      sb->timers.erase(sb->timers.begin() + static_cast<std::ptrdiff_t>(idx));
++    }
++    ++fired;
++    sb->host_calls = 0;
++    sb->interrupt_fired = false;
++    sb->deadline_ms = now + kTimerBudgetMs;
++    JSValue result = JS_Call(sb->ctx, timer.callback, JS_UNDEFINED, 0, nullptr);
++    // The timer budget temporarily replaced the call's interrupt deadline;
++    // restore it so a running call keeps its cutoff.
++    sb->deadline_ms = sb->call.active ? sb->call.deadline_ms : 0;
++    if (JS_IsException(result)) {
++      const std::string message = take_exception_message(sb->ctx);
++      log_line("plugin %s: timer callback failed: %s", sb->config.id.c_str(),
++               message.c_str());
++      if (message == "out of memory") {
++        sb->discard_pending = true;
++        sb->discard_reason = "out of memory";
++      } else if (sb->interrupt_fired) {
++        sb->discard_pending = true;
++        sb->discard_reason = "timer callback timed out";
++      }
++    }
++    JS_FreeValue(sb->ctx, result);
++    // Free the copy's reference: for a one-shot timer this is the entry's
++    // transferred reference (erase does not free it); for a repeating timer
++    // it is the dup taken above (the entry keeps its own reference, or the
++    // callback cleared the entry during the call and this was the last one).
++    JS_FreeValue(sb->ctx, timer.callback);
++  }
++}
++
++void pump_jobs(SandboxImpl* sb) {
++  for (std::size_t i = 0; i < kMaxPendingJobsPerPump; ++i) {
++    JSContext* ctx = nullptr;
++    const int ran = JS_ExecutePendingJob(sb->rt, &ctx);
++    if (ran <= 0) {
++      if (ran < 0 && ctx) {
++        const std::string message = take_exception_message(ctx);
++        log_line("plugin %s: pending job failed: %s", sb->config.id.c_str(),
++                 message.c_str());
++        if (message == "out of memory") {
++          sb->discard_pending = true;
++          sb->discard_reason = "out of memory";
++        }
++      }
++      break;
++    }
++  }
++}
++
++void pump_fetches(SandboxImpl* sb) {
++  // Index loop: a resolve/reject callback may start another fetch, which
++  // would invalidate an iterator.
++  for (std::size_t idx = 0; idx < sb->fetches.size();) {
++    network::Snapshot snap;
++    if (!network::sandbox_snapshot(sb->fetches[idx].task_id, snap)) {
++      JSValue reject = sb->fetches[idx].reject;
++      JSValue resolve = sb->fetches[idx].resolve;
++      sb->fetches.erase(sb->fetches.begin() + static_cast<std::ptrdiff_t>(idx));
++      JSValue err = JS_NewError(sb->ctx);
++      JS_SetPropertyStr(sb->ctx, err, "message", JS_NewString(sb->ctx, "fetch: lost network task"));
++      JSValue result = JS_Call(sb->ctx, reject, JS_UNDEFINED, 1, &err);
++      JS_FreeValue(sb->ctx, result);
++      JS_FreeValue(sb->ctx, err);
++      JS_FreeValue(sb->ctx, resolve);
++      JS_FreeValue(sb->ctx, reject);
++      continue;
++    }
++    if (snap.state != "completed" && snap.state != "failed" && snap.state != "cancelled") {
++      ++idx;
++      continue;
++    }
++    JSValue resolve = sb->fetches[idx].resolve;
++    JSValue reject = sb->fetches[idx].reject;
++    sb->fetches.erase(sb->fetches.begin() + static_cast<std::ptrdiff_t>(idx));
++    if (snap.state == "completed" && snap.status > 0) {
++      JSValue response = make_response(sb->ctx, sb, snap);
++      JSValue result = JS_Call(sb->ctx, resolve, JS_UNDEFINED, 1, &response);
++      JS_FreeValue(sb->ctx, result);
++      JS_FreeValue(sb->ctx, response);
++    } else {
++      JSValue err = JS_NewError(sb->ctx);
++      const std::string message = snap.error.empty() ? "fetch failed" : snap.error;
++      JS_SetPropertyStr(sb->ctx, err, "message",
++                        JS_NewStringLen(sb->ctx, message.data(), message.size()));
++      JSValue result = JS_Call(sb->ctx, reject, JS_UNDEFINED, 1, &err);
++      JS_FreeValue(sb->ctx, result);
++      JS_FreeValue(sb->ctx, err);
++    }
++    JS_FreeValue(sb->ctx, resolve);
++    JS_FreeValue(sb->ctx, reject);
++  }
++}
++
++void pump_one(SandboxImpl* sb) {
++  if (!sb->rt) return;
++  // A starting module settles through the job queue; nothing else can run yet.
++  if (sb->start_state == StartState::kStarting) {
++    pump_jobs(sb);
++    if (sb->start_state != StartState::kStarting) {
++      // fall through: it just settled (or failed and discarded the runtime)
++      if (!sb->rt) return;
++    } else {
++      const JSPromiseStateEnum state = JS_PromiseState(sb->ctx, sb->start_promise);
++      if (state == JS_PROMISE_FULFILLED) {
++        JS_FreeValue(sb->ctx, sb->start_promise);
++        sb->start_promise = JS_UNDEFINED;
++        // The evaluation promise fulfills with undefined; the namespace
++        // comes from the entry def.
++        JSValue ns = JS_GetModuleNamespace(sb->ctx, sb->entry_def);
++        if (JS_IsException(ns)) {
++          fail_start(sb, "cannot evaluate " + sb->config.main_file + ": " +
++                             take_exception_message(sb->ctx));
++        } else if (!finalize_start(sb, ns)) {
++          return;
++        }
++      } else if (state == JS_PROMISE_REJECTED) {
++        JSValue rejection = JS_PromiseResult(sb->ctx, sb->start_promise);
++        JS_FreeValue(sb->ctx, sb->start_promise);
++        sb->start_promise = JS_UNDEFINED;
++        const std::string message = exception_message(sb->ctx, rejection);
++        JS_FreeValue(sb->ctx, rejection);
++        fail_start(sb, "cannot evaluate " + sb->config.main_file + ": " + message);
++        return;
++      } else if (now_ms() > sb->start_deadline_ms) {
++        fail_start(sb, "top-level await did not settle within 30 s");
++        return;
++      }
++    }
++  }
++  if (sb->start_state == StartState::kReady) {
++    pump_timers(sb);
++    if (!sb->rt) return;
++    pump_jobs(sb);
++    if (!sb->rt) return;
++    pump_fetches(sb);
++    if (!sb->rt) return;
++    if (sb->call.waiting_for_start) {
++      sb->call.waiting_for_start = false;
++      invoke_call(sb);
++    }
++    // An async call that never settles (e.g. awaiting a promise nobody
++    // resolves) is cut off by the wall-clock deadline; the interrupt
++    // handler only covers JS that is actually executing.
++    if (sb->call.active && now_ms() > sb->call.deadline_ms) {
++      sb->discard_pending = true;
++      sb->discard_reason = "call timed out";
++      fail_current_call(sb, "timeout", "plugin call timed out");
++    }
++  }
++  if (sb->discard_pending) {
++    const std::string reason = sb->discard_reason.empty() ? "discarded" : sb->discard_reason;
++    discard_runtime(sb, reason);
++    return;
++  }
++  flush_storage(sb);
++}
++
++}  // namespace
++
++// ---------------------------------------------------------------------------
++// Public API
++// ---------------------------------------------------------------------------
++namespace {
++// The public handle type (plugin_sandbox::Sandbox, forward-declared in the
++// header) is opaque; the real state lives in SandboxImpl. Convert at the
++// boundary so the header never has to see the implementation struct.
++SandboxImpl* impl(Sandbox* sb) { return reinterpret_cast<SandboxImpl*>(sb); }
++Sandbox* opaque(SandboxImpl* state) { return reinterpret_cast<Sandbox*>(state); }
++}  // namespace
++
++void set_log_fn(LogFn fn) { g_log_fn = fn; }
++
++bool compile_check(const Config& config, std::vector<std::string>& exports_out,
++                   std::string& error) {
++  return compile_check_impl(config, exports_out, error);
++}
++
++Sandbox* create(const Config& config_in, std::string& error) {
++  Config config = config_in;
++  config.plugin_dir = absolute_plugin_dir(config.plugin_dir);
++  if (config.id.empty() || config.id == "local") {
++    error = "invalid plugin id";
++    return nullptr;
++  }
++  for (const char c : config.id)
++    if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
++        !(c >= '0' && c <= '9') && c != '.' && c != '_' && c != '-') {
++      error = "invalid plugin id";
++      return nullptr;
++    }
++  if (config.plugin_dir.empty() || config.data_dir.empty()) {
++    error = "plugin_dir and data_dir are required";
++    return nullptr;
++  }
++  if (!validate_main_file(config, error)) return nullptr;
++  if (config.language != "zh-CN" && config.language != "en") {
++    error = "language must be zh-CN or en";
++    return nullptr;
++  }
++  auto* sb = new SandboxImpl();
++  sb->config = config;
++  sb->loader_state.plugin_dir = config.plugin_dir;
++  if (!mkdir_p(config.data_dir, 0700)) {
++    error = "cannot create data directory " + config.data_dir + ": " + std::strerror(errno);
++    delete sb;
++    return nullptr;
++  }
++  // Settings: the persisted settings.json wins over the passed defaults.
++  std::map<std::string, std::string> settings;
++  std::string parse_error;
++  if (!parse_json_object_text(config.settings_json, settings, true, parse_error)) {
++    error = "invalid settings: " + parse_error;
++    delete sb;
++    return nullptr;
++  }
++  const std::string settings_path = config.data_dir + "/settings.json";
++  if (std::FILE* probe = std::fopen(settings_path.c_str(), "rb")) {
++    std::fclose(probe);
++    std::map<std::string, std::string> disk_settings;
++    if (parse_json_object_file(settings_path, disk_settings, true, parse_error)) {
++      settings = disk_settings;
++    } else {
++      log_line("plugin %s: ignoring corrupt settings.json: %s", config.id.c_str(),
++               parse_error.c_str());
++    }
++  }
++  sb->settings = settings;
++  const std::string storage_path = config.data_dir + "/storage.json";
++  if (std::FILE* probe = std::fopen(storage_path.c_str(), "rb")) {
++    std::fclose(probe);
++    std::map<std::string, std::string> storage;
++    if (parse_json_object_file(storage_path, storage, false, parse_error)) {
++      sb->storage = storage;
++    } else {
++      log_line("plugin %s: ignoring corrupt storage.json: %s", config.id.c_str(),
++               parse_error.c_str());
++    }
++  }
++  const std::string locale_path =
++      config.plugin_dir + "/locales/" + config.language + ".json";
++  if (std::FILE* probe = std::fopen(locale_path.c_str(), "rb")) {
++    std::fclose(probe);
++    std::map<std::string, std::string> locales;
++    if (parse_json_object_file(locale_path, locales, true, parse_error)) {
++      sb->locales = locales;
++    } else {
++      log_line("plugin %s: ignoring corrupt locales file: %s", config.id.c_str(),
++               parse_error.c_str());
++    }
++  }
++  std::vector<std::string> found_exports;
++  if (!compile_check_impl(config, found_exports, error)) {
++    delete sb;
++    return nullptr;
++  }
++  sb->exports = found_exports;
++  live_sandboxes().push_back(sb);
++  log_line("plugin %s: created (%zu exports)", config.id.c_str(), sb->exports.size());
++  return opaque(sb);
++}
++
++void destroy(Sandbox* sandbox) {
++  if (!sandbox) return;
++  SandboxImpl* sb = impl(sandbox);
++  auto& live = live_sandboxes();
++  live.erase(std::remove(live.begin(), live.end(), sb), live.end());
++  flush_storage(sb);
++  if (sb->rt) discard_runtime(sb, "destroyed");
++  delete sb;
++}
++
++std::vector<std::string> exports(Sandbox* sandbox) {
++  return sandbox ? impl(sandbox)->exports : std::vector<std::string>{};
++}
++
++bool can(Sandbox* sandbox, const char* name) {
++  if (!sandbox || !name) return false;
++  const std::vector<std::string>& ex = impl(sandbox)->exports;
++  return std::find(ex.begin(), ex.end(), name) != ex.end();
++}
++
++std::uint32_t call_start(Sandbox* sandbox, const char* method,
++                         const std::string& params_json, bool sign_in,
++                         std::string& error_out) {
++  if (!sandbox || !method) {
++    error_out = "no sandbox";
++    return 0;
++  }
++  SandboxImpl* sb = impl(sandbox);
++  if (sb->fault_disabled) {
++    error_out = "disabled";
++    return 0;
++  }
++  if (sb->call.active || sb->call.waiting_for_start) {
++    error_out = "busy";
++    return 0;
++  }
++  if (!can(sandbox, method)) {
++    error_out = "unsupported";
++    return 0;
++  }
++  ActiveCall& call = sb->call;
++  call = ActiveCall{};
++  call.active = true;
++  call.id = sb->next_call_id++;
++  call.method = method;
++  call.params_json = params_json;
++  call.sign_in = sign_in;
++  call.state = CallState::kPending;
++  if (sb->start_state == StartState::kFailed) {
++    fail_current_call(sb, "start failed", sb->start_error);
++    error_out = "start failed: " + sb->start_error;
++    return 0;
++  }
++  if (sb->start_state != StartState::kReady) {
++    std::string error;
++    if (!begin_start(sb, error)) {
++      fail_current_call(sb, "start failed", error);
++      error_out = "start failed: " + error;
++      return 0;
++    }
++    if (sb->start_state == StartState::kStarting) {
++      call.waiting_for_start = true;
++      return call.id;
++    }
++    if (sb->start_state != StartState::kReady) {
++      fail_current_call(sb, "start failed", sb->start_error);
++      error_out = "start failed: " + sb->start_error;
++      return 0;
++    }
++  }
++  if (!invoke_call(sb)) {
++    // The call already failed inside invoke_call; report it through the
++    // poll path, but the caller asked for an immediate error here.
++    error_out = call.error_code.empty()
++                    ? call.error_message
++                    : call.error_code + ": " + call.error_message;
++    return 0;
++  }
++  return call.id;
++}
++
++CallState call_poll(Sandbox* sandbox, std::uint32_t call_id, std::string& result_json,
++                    std::string& error_code, std::string& error_message) {
++  if (!sandbox) {
++    error_code = "";
++    error_message = "unknown call";
++    return CallState::kFailed;
++  }
++  SandboxImpl* sb = impl(sandbox);
++  if (sb->call.id != call_id) {
++    error_code = "";
++    error_message = "unknown call";
++    return CallState::kFailed;
++  }
++  if (sb->call.active || sb->call.waiting_for_start) return CallState::kPending;
++  result_json = sb->call.result_json;
++  error_code = sb->call.error_code;
++  error_message = sb->call.error_message;
++  return sb->call.state;
++}
++
++bool take_sign_in_prompt(Sandbox* sandbox, std::string& qr_url, std::string& text) {
++  if (!sandbox) return false;
++  SandboxImpl* sb = impl(sandbox);
++  if (!sb->sign_in_pending) return false;
++  qr_url = sb->sign_in_qr;
++  text = sb->sign_in_text;
++  sb->sign_in_pending = false;
++  return true;
++}
++
++bool apply_settings(Sandbox* sandbox, const std::string& settings_json,
++                    std::string& error) {
++  if (!sandbox) {
++    error = "no sandbox";
++    return false;
++  }
++  SandboxImpl* sb = impl(sandbox);
++  std::map<std::string, std::string> settings;
++  if (!parse_json_object_text(settings_json, settings, true, error)) return false;
++  std::string json = "{";
++  bool first = true;
++  for (const auto& [key, value] : settings) {
++    if (!first) json += ",";
++    first = false;
++    json += json_escape(key);
++    json += ":";
++    json += json_escape(value);
++  }
++  json += "}";
++  if (!write_file_atomic(sb->config.data_dir + "/settings.json", json, error))
++    return false;
++  sb->settings = settings;
++  if (sb->rt) discard_runtime(sb, "settings changed");
++  return true;
++}
++
++bool fault_disabled(Sandbox* sandbox) { return sandbox && impl(sandbox)->fault_disabled; }
++
++void reset_faults(Sandbox* sandbox) {
++  if (!sandbox) return;
++  SandboxImpl* sb = impl(sandbox);
++  sb->fault_disabled = false;
++  sb->rebuild_times_ms.clear();
++}
++
++void pump_all() {
++  // Copy the list: a pump may destroy a sandbox (fault-disable path only
++  // discards runtimes; destruction itself happens via destroy()).
++  const std::vector<SandboxImpl*> live = live_sandboxes();
++  for (SandboxImpl* sb : live) pump_one(sb);
++}
++
++std::string eval_for_test(Sandbox* sandbox, const char* js) {
++  if (!sandbox || !js) return "error: no sandbox";
++  SandboxImpl* sb = impl(sandbox);
++  if (sb->fault_disabled) return "error: plugin is fault-disabled";
++  if (sb->start_state == StartState::kFailed)
++    return "error: start failed: " + sb->start_error;
++  if (sb->start_state != StartState::kReady) {
++    std::string error;
++    if (!begin_start(sb, error)) return "error: start failed: " + error;
++    // The module may still be starting (top-level await): pump until it
++    // settles or the start deadline passes instead of reporting "starting".
++    const std::int64_t deadline = now_ms() + 30000;
++    while (sb->start_state == StartState::kStarting && now_ms() < deadline) {
++      pump_all();
++      if (sb->start_state == StartState::kStarting)
++        std::this_thread::sleep_for(std::chrono::milliseconds(2));
++    }
++    if (sb->start_state == StartState::kStarting)
++      return "error: plugin is still starting (top-level await pending)";
++    if (sb->start_state != StartState::kReady)
++      return "error: start failed: " + sb->start_error;
++  }
++  JSContext* ctx = sb->ctx;
++  JSValue result = JS_Eval(ctx, js, std::strlen(js), "<test>", JS_EVAL_TYPE_GLOBAL);
++  if (JS_IsException(result)) return "error: " + take_exception_message(ctx);
++  Value json{ctx, JS_JSONStringify(ctx, result, JS_UNDEFINED, JS_UNDEFINED)};
++  JS_FreeValue(ctx, result);
++  if (JS_IsException(json.value)) {
++    JS_FreeValue(ctx, json.value);
++    return "error: result is not JSON-serializable";
++  }
++  std::size_t size = 0;
++  const char* text = JS_ToCStringLen(ctx, &size, json.value);
++  if (!text) return "error: cannot read result";
++  std::string out(text, size);
++  JS_FreeCString(ctx, text);
++  return out;
++}
++
++}  // namespace plugin_sandbox

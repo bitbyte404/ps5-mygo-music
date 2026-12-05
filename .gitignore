@@ -1,0 +1,7 @@
+# 登录态与凭证（绝不提交进 git）
+
+credentials/
+*.token
+*.cookie
+*.session
+qr-login-*.json

@@ -1,0 +1,1 @@
+{"description":"Test plugin that asks for a process permission, which the PS5 sandbox never grants. Install must be refused with an explicit 'not supported on PS5' message.","id":"test-plugin-process","main":"index.js","minAppVersion":"0.1.0","name":"Process Test Plugin","permissions":{"network":[],"process":true},"settings":[],"version":"0.1.0"}
